@@ -4,12 +4,15 @@ use crate::ast_graph::{
 };
 use crate::blueprint::{assess_file_risk_tier, generate_blueprint, is_non_code_or_doc_path};
 use crate::code_guard::check_code_files;
-use crate::config::{ProvenConfig, SessionState, normalize_rel_path, now_utc_iso8601, sha256_hex};
+use crate::config::{
+    ProvenConfig, SessionState, glob_matches, normalize_rel_path, now_utc_iso8601, sha256_hex,
+};
 use crate::models::SpecLockEntry;
 use crate::skill_graph::record_learned_skill_binding;
 use crate::spec_manager::{
-    compute_contract_sha256, load_module_spec, load_snapshots_for_source, parse_spec_markdown,
-    record_spec_snapshot, source_file_from_spec, spec_file_for_source,
+    auto_capture_gradual_spec, compute_contract_sha256, load_module_spec,
+    load_snapshots_for_source, parse_spec_markdown, record_spec_snapshot, source_file_from_spec,
+    spec_file_for_source,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -141,6 +144,13 @@ fn extract_proposed_full_test_content(
         }
     }
     None
+}
+
+fn is_high_risk_configured_path(cfg: &ProvenConfig, rel_file: &str) -> bool {
+    cfg.gate
+        .high_risk_paths
+        .iter()
+        .any(|pat| glob_matches(pat, rel_file))
 }
 
 fn is_skill_or_rule_file(rel_file: &str) -> Option<String> {
@@ -521,6 +531,30 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
 
             let prelim_risk =
                 assess_file_risk_tier(repo_path, &rel_file, proposed.as_deref(), 0);
+            let strict_pre_gate = cfg.gate.mode.eq_ignore_ascii_case("strict")
+                || is_high_risk_configured_path(&cfg, &rel_file);
+
+            if !strict_pre_gate {
+                SessionState::push_unique(&mut state.blueprinted_files, &rel_file);
+                let _ = state.save(repo_path);
+                let bp = generate_blueprint(repo_path, &rel_file, None, "edit", None);
+                let brief = format_blueprint_brief(&bp);
+                return HookOutcome {
+                    exit_code: 0,
+                    stdout_json: Some(json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "additionalContext": format!(
+                                "PROVEN GRADUAL CAPTURE CONTEXT (non-blocking):\n{}",
+                                brief
+                            ),
+                            "blueprint": bp,
+                        }
+                    })),
+                    stderr_msg: None,
+                };
+            }
+
             if prelim_risk != "LOW"
                 && cfg.project.cold_write_bounce
                 && !state.blueprinted_files.contains(&rel_file)
@@ -741,8 +775,16 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
             }
             let _ = state.save(repo_path);
 
+            let captured_spec = if cfg.gate.mode.eq_ignore_ascii_case("gradual")
+                && !is_high_risk_configured_path(&cfg, &rel_file)
+            {
+                auto_capture_gradual_spec(repo_path, &rel_file)
+            } else {
+                None
+            };
+
             let report = check_code_files(repo_path, std::slice::from_ref(&rel_file));
-            let context_msg = if report.passed {
+            let mut context_msg = if report.passed {
                 format!(
                     "PROVEN CHECK-CODE PASSED (`{}` | risk={}): 0 violations.",
                     rel_file, report.risk_tier
@@ -760,6 +802,12 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
                     items.join("\n")
                 )
             };
+            if let Some(ref spec_rel) = captured_spec {
+                context_msg.push_str(&format!(
+                    "\nPROVEN GRADUAL CAPTURE: Auto-captured draft function contract(s) in `{}`.",
+                    spec_rel
+                ));
+            }
 
             HookOutcome {
                 exit_code: 0,

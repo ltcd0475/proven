@@ -37,8 +37,30 @@ impl Default for ProjectConfig {
     }
 }
 
+fn default_gate_mode() -> String {
+    "gradual".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_timeout_multiplier() -> u64 {
+    4
+}
+
+fn default_min_timeout_ms() -> u64 {
+    10_000
+}
+
+fn default_max_timeout_ms() -> u64 {
+    120_000
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GateConfig {
+    #[serde(default = "default_gate_mode")]
+    pub mode: String,
     pub enforce_on_stop: bool,
     pub spec_before_code: bool,
     pub forbid_ai_shortcuts: bool,
@@ -49,6 +71,7 @@ pub struct GateConfig {
 impl Default for GateConfig {
     fn default() -> Self {
         Self {
+            mode: default_gate_mode(),
             enforce_on_stop: true,
             spec_before_code: true,
             forbid_ai_shortcuts: true,
@@ -63,12 +86,40 @@ impl Default for GateConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnersConfig {
+    #[serde(default = "default_true")]
+    pub sandbox: bool,
+    #[serde(default = "default_timeout_multiplier")]
+    pub timeout_multiplier: u64,
+    #[serde(default = "default_min_timeout_ms")]
+    pub min_timeout_ms: u64,
+    #[serde(default = "default_max_timeout_ms")]
+    pub max_timeout_ms: u64,
+    #[serde(default)]
+    pub custom: BTreeMap<String, String>,
+}
+
+impl Default for RunnersConfig {
+    fn default() -> Self {
+        Self {
+            sandbox: true,
+            timeout_multiplier: default_timeout_multiplier(),
+            min_timeout_ms: default_min_timeout_ms(),
+            max_timeout_ms: default_max_timeout_ms(),
+            custom: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProvenConfig {
     #[serde(default)]
     pub project: ProjectConfig,
     #[serde(default)]
     pub gate: GateConfig,
+    #[serde(default)]
+    pub runners: RunnersConfig,
     #[serde(default)]
     pub architecture_layers: Vec<LayerRule>,
     #[serde(default)]
@@ -286,6 +337,7 @@ pub fn ensure_proven_gitignore(repo_path: &Path) {
             "memory_cls.json\n",
             "graph.cache\n",
             "repo_mutation.lock\n",
+            "mut_target/\n",
             "benchmark_arena/\n",
             "\n",
             "# Shared team knowledge (safe to track if desired)\n",
@@ -296,393 +348,215 @@ pub fn ensure_proven_gitignore(repo_path: &Path) {
     }
 }
 
-fn strip_toml_comment(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in line.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            out.push(ch);
-            escaped = true;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            out.push(ch);
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            out.push(ch);
-            continue;
-        }
-        if ch == '#' && !in_double && !in_single {
-            break;
-        }
-        out.push(ch);
-    }
-    out
+#[derive(Debug, Deserialize, Serialize)]
+struct RawProjectToml {
+    #[serde(default = "default_max_skill_tokens")]
+    max_skill_tokens: usize,
+    #[serde(default = "default_top_k_skills")]
+    top_k_skills: usize,
+    #[serde(default = "default_true", alias = "ColdWriteBounce")]
+    cold_write_bounce: bool,
+    #[serde(default = "default_specs_dir")]
+    specs_dir: String,
 }
 
-fn unquote_toml_str(raw: &str) -> String {
-    let t = raw.trim();
-    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
-        let inner = &t[1..t.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(ch);
-            }
+fn default_max_skill_tokens() -> usize {
+    800
+}
+
+fn default_top_k_skills() -> usize {
+    3
+}
+
+fn default_specs_dir() -> String {
+    "docs/specs".to_string()
+}
+
+impl Default for RawProjectToml {
+    fn default() -> Self {
+        Self {
+            max_skill_tokens: default_max_skill_tokens(),
+            top_k_skills: default_top_k_skills(),
+            cold_write_bounce: true,
+            specs_dir: default_specs_dir(),
         }
-        out
-    } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
-        t[1..t.len() - 1].to_string()
-    } else {
-        t.to_string()
     }
 }
 
-fn parse_toml_string_array(raw: &str) -> Vec<String> {
-    let t = raw.trim();
-    let inner = t
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(t)
-        .trim();
-    if inner.is_empty() {
-        return Vec::new();
-    }
-    let mut items = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            cur.push(ch);
-            escaped = true;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            cur.push(ch);
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            cur.push(ch);
-            continue;
-        }
-        if ch == ',' && !in_double && !in_single {
-            let val = unquote_toml_str(&cur);
-            if !val.is_empty() {
-                items.push(val);
-            }
-            cur.clear();
-            continue;
-        }
-        cur.push(ch);
-    }
-    let tail = unquote_toml_str(&cur);
-    if !tail.is_empty() {
-        items.push(tail);
-    }
-    items
+#[derive(Debug, Deserialize, Serialize)]
+struct RawGateToml {
+    #[serde(default = "default_gate_mode")]
+    mode: String,
+    #[serde(default = "default_true")]
+    enforce_on_stop: bool,
+    #[serde(default = "default_true")]
+    spec_before_code: bool,
+    #[serde(default = "default_true")]
+    forbid_ai_shortcuts: bool,
+    #[serde(default = "default_high_risk_paths")]
+    high_risk_paths: Vec<String>,
 }
 
-fn split_toml_kv(stmt: &str) -> Option<(String, String)> {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in stmt.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '=' && !in_double && !in_single {
-            let k = unquote_toml_str(&stmt[..idx]);
-            let v = stmt[idx + 1..].trim().to_string();
-            if !k.is_empty() {
-                return Some((k, v));
-            }
-            return None;
+fn default_high_risk_paths() -> Vec<String> {
+    GateConfig::default().high_risk_paths
+}
+
+impl Default for RawGateToml {
+    fn default() -> Self {
+        let d = GateConfig::default();
+        Self {
+            mode: d.mode,
+            enforce_on_stop: d.enforce_on_stop,
+            spec_before_code: d.spec_before_code,
+            forbid_ai_shortcuts: d.forbid_ai_shortcuts,
+            high_risk_paths: d.high_risk_paths,
         }
     }
-    None
 }
 
-fn bracket_balance(s: &str) -> i32 {
-    let mut bal = 0i32;
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in s.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if !in_double && !in_single {
-            if ch == '[' {
-                bal += 1;
-            } else if ch == ']' {
-                bal -= 1;
-            }
+#[derive(Debug, Deserialize, Serialize)]
+struct RawRunnersToml {
+    #[serde(default = "default_true")]
+    sandbox: bool,
+    #[serde(default = "default_timeout_multiplier")]
+    timeout_multiplier: u64,
+    #[serde(default = "default_min_timeout_ms")]
+    min_timeout_ms: u64,
+    #[serde(default = "default_max_timeout_ms")]
+    max_timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    custom: BTreeMap<String, String>,
+}
+
+impl Default for RawRunnersToml {
+    fn default() -> Self {
+        let d = RunnersConfig::default();
+        Self {
+            sandbox: d.sandbox,
+            timeout_multiplier: d.timeout_multiplier,
+            min_timeout_ms: d.min_timeout_ms,
+            max_timeout_ms: d.max_timeout_ms,
+            custom: d.custom,
         }
     }
-    bal
 }
 
-fn format_toml_str(s: &str) -> String {
-    let escaped = s
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t");
-    format!("\"{}\"", escaped)
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct RawArchitectureToml {
+    #[serde(default)]
+    layers: Vec<LayerRule>,
 }
 
-fn format_toml_array(items: &[String]) -> String {
-    let parts: Vec<String> = items.iter().map(|s| format_toml_str(s)).collect();
-    format!("[{}]", parts.join(", "))
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct RawSkillsToml {
+    #[serde(default)]
+    bindings: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct RawProvenToml {
+    #[serde(default)]
+    project: RawProjectToml,
+    #[serde(default)]
+    gate: RawGateToml,
+    #[serde(default)]
+    runners: RawRunnersToml,
+    #[serde(default)]
+    architecture: RawArchitectureToml,
+    #[serde(default)]
+    skills: RawSkillsToml,
 }
 
 impl ProvenConfig {
     pub fn parse_toml(raw: &str) -> Self {
-        let mut cfg = Self::default();
-        let mut section = String::new();
-        let mut cur_layer: Option<LayerRule> = None;
+        let Ok(parsed) = toml::from_str::<RawProvenToml>(raw) else {
+            return Self::default();
+        };
 
-        // Collect logical statements (supporting multiline arrays)
-        let mut stmts: Vec<String> = Vec::new();
-        let mut buf = String::new();
-        let mut depth = 0i32;
-        for raw_line in raw.lines() {
-            let cleaned = strip_toml_comment(raw_line);
-            let trimmed = cleaned.trim();
-            if trimmed.is_empty() && depth <= 0 {
-                continue;
-            }
-            if buf.is_empty() {
-                buf.push_str(trimmed);
+        let specs_dir = normalize_rel_path(&parsed.project.specs_dir);
+        let project = ProjectConfig {
+            max_skill_tokens: parsed.project.max_skill_tokens.max(100),
+            top_k_skills: parsed.project.top_k_skills.max(1),
+            cold_write_bounce: parsed.project.cold_write_bounce,
+            specs_dir: if specs_dir.is_empty() {
+                default_specs_dir()
             } else {
-                buf.push(' ');
-                buf.push_str(trimmed);
-            }
-            depth += bracket_balance(trimmed);
-            if depth <= 0 {
-                let s = buf.trim().to_string();
-                if !s.is_empty() {
-                    stmts.push(s);
-                }
-                buf.clear();
-                depth = 0;
-            }
-        }
-        if !buf.trim().is_empty() {
-            stmts.push(buf.trim().to_string());
-        }
+                specs_dir
+            },
+        };
 
-        for stmt in stmts {
-            if stmt.starts_with("[[") && stmt.ends_with("]]") {
-                if let Some(layer) = cur_layer.take() {
-                    cfg.architecture_layers.push(layer);
-                }
-                let sec = stmt[2..stmt.len() - 2].trim().to_string();
-                section = sec.clone();
-                if sec == "architecture.layers" {
-                    cur_layer = Some(LayerRule {
-                        name: "layer".to_string(),
-                        globs: Vec::new(),
-                        forbid_imports: Vec::new(),
-                        reason: String::new(),
-                    });
-                }
-                continue;
-            }
-            if stmt.starts_with('[') && stmt.ends_with(']') {
-                if let Some(layer) = cur_layer.take() {
-                    cfg.architecture_layers.push(layer);
-                }
-                section = stmt[1..stmt.len() - 1].trim().to_string();
-                continue;
-            }
+        let mode_norm = parsed.gate.mode.trim().to_ascii_lowercase();
+        let mode = if mode_norm == "strict" {
+            "strict".to_string()
+        } else {
+            "gradual".to_string()
+        };
+        let gate = GateConfig {
+            mode,
+            enforce_on_stop: parsed.gate.enforce_on_stop,
+            spec_before_code: parsed.gate.spec_before_code,
+            forbid_ai_shortcuts: parsed.gate.forbid_ai_shortcuts,
+            high_risk_paths: parsed.gate.high_risk_paths,
+        };
 
-            let Some((key, val)) = split_toml_kv(&stmt) else {
-                continue;
-            };
-            match section.as_str() {
-                "project" => match key.as_str() {
-                    "max_skill_tokens" => {
-                        if let Ok(v) = val.trim().parse::<usize>() {
-                            cfg.project.max_skill_tokens = v.max(100);
-                        }
-                    }
-                    "top_k_skills" => {
-                        if let Ok(v) = val.trim().parse::<usize>() {
-                            cfg.project.top_k_skills = v.max(1);
-                        }
-                    }
-                    "cold_write_bounce" | "ColdWriteBounce" => {
-                        if let Ok(v) = val.trim().parse::<bool>() {
-                            cfg.project.cold_write_bounce = v;
-                        }
-                    }
-                    "specs_dir" => {
-                        let s = unquote_toml_str(&val);
-                        if !s.is_empty() {
-                            cfg.project.specs_dir = normalize_rel_path(&s);
-                        }
-                    }
-                    _ => {}
-                },
-                "gate" => match key.as_str() {
-                    "enforce_on_stop" => {
-                        if let Ok(v) = val.trim().parse::<bool>() {
-                            cfg.gate.enforce_on_stop = v;
-                        }
-                    }
-                    "spec_before_code" => {
-                        if let Ok(v) = val.trim().parse::<bool>() {
-                            cfg.gate.spec_before_code = v;
-                        }
-                    }
-                    "forbid_ai_shortcuts" => {
-                        if let Ok(v) = val.trim().parse::<bool>() {
-                            cfg.gate.forbid_ai_shortcuts = v;
-                        }
-                    }
-                    "high_risk_paths" => {
-                        cfg.gate.high_risk_paths = parse_toml_string_array(&val);
-                    }
-                    _ => {}
-                },
-                "architecture.layers" => {
-                    if let Some(layer) = cur_layer.as_mut() {
-                        match key.as_str() {
-                            "name" => layer.name = unquote_toml_str(&val),
-                            "globs" => layer.globs = parse_toml_string_array(&val),
-                            "forbid_imports" => {
-                                layer.forbid_imports = parse_toml_string_array(&val)
-                            }
-                            "reason" => layer.reason = unquote_toml_str(&val),
-                            _ => {}
-                        }
-                    }
-                }
-                "skills.bindings" => {
-                    let skills = parse_toml_string_array(&val);
-                    if !key.is_empty() && !skills.is_empty() {
-                        cfg.skill_bindings.insert(normalize_rel_path(&key), skills);
-                    }
-                }
-                _ => {}
+        let min_t = parsed.runners.min_timeout_ms.max(1_000);
+        let max_t = parsed.runners.max_timeout_ms.max(min_t);
+        let runners = RunnersConfig {
+            sandbox: parsed.runners.sandbox,
+            timeout_multiplier: parsed.runners.timeout_multiplier.max(1),
+            min_timeout_ms: min_t,
+            max_timeout_ms: max_t,
+            custom: parsed.runners.custom,
+        };
+
+        let mut skill_bindings = BTreeMap::new();
+        for (glob_pat, skills) in parsed.skills.bindings {
+            let norm_k = normalize_rel_path(&glob_pat);
+            if !norm_k.is_empty() && !skills.is_empty() {
+                skill_bindings.insert(norm_k, skills);
             }
         }
 
-        if let Some(layer) = cur_layer.take() {
-            cfg.architecture_layers.push(layer);
+        Self {
+            project,
+            gate,
+            runners,
+            architecture_layers: parsed.architecture.layers,
+            skill_bindings,
         }
-        cfg
     }
 
     pub fn to_toml(&self) -> String {
-        let mut out = String::new();
-        out.push_str("# Proven Agent Control Kit Configuration\n\n");
-        out.push_str("[project]\n");
-        out.push_str(&format!(
-            "max_skill_tokens = {}\n",
-            self.project.max_skill_tokens
-        ));
-        out.push_str(&format!("top_k_skills = {}\n", self.project.top_k_skills));
-        out.push_str(&format!(
-            "cold_write_bounce = {}\n",
-            self.project.cold_write_bounce
-        ));
-        out.push_str(&format!(
-            "specs_dir = {}\n\n",
-            format_toml_str(&self.project.specs_dir)
-        ));
-
-        out.push_str("[gate]\n");
-        out.push_str(&format!(
-            "enforce_on_stop = {}\n",
-            self.gate.enforce_on_stop
-        ));
-        out.push_str(&format!(
-            "spec_before_code = {}\n",
-            self.gate.spec_before_code
-        ));
-        out.push_str(&format!(
-            "forbid_ai_shortcuts = {}\n",
-            self.gate.forbid_ai_shortcuts
-        ));
-        out.push_str(&format!(
-            "high_risk_paths = {}\n",
-            format_toml_array(&self.gate.high_risk_paths)
-        ));
-
-        for layer in &self.architecture_layers {
-            out.push_str("\n[[architecture.layers]]\n");
-            out.push_str(&format!("name = {}\n", format_toml_str(&layer.name)));
-            out.push_str(&format!("globs = {}\n", format_toml_array(&layer.globs)));
-            out.push_str(&format!(
-                "forbid_imports = {}\n",
-                format_toml_array(&layer.forbid_imports)
-            ));
-            out.push_str(&format!("reason = {}\n", format_toml_str(&layer.reason)));
-        }
-
-        out.push_str("\n[skills.bindings]\n");
-        for (glob_pat, skills) in &self.skill_bindings {
-            out.push_str(&format!(
-                "{} = {}\n",
-                format_toml_str(glob_pat),
-                format_toml_array(skills)
-            ));
-        }
-        out
+        let raw = RawProvenToml {
+            project: RawProjectToml {
+                max_skill_tokens: self.project.max_skill_tokens,
+                top_k_skills: self.project.top_k_skills,
+                cold_write_bounce: self.project.cold_write_bounce,
+                specs_dir: self.project.specs_dir.clone(),
+            },
+            gate: RawGateToml {
+                mode: self.gate.mode.clone(),
+                enforce_on_stop: self.gate.enforce_on_stop,
+                spec_before_code: self.gate.spec_before_code,
+                forbid_ai_shortcuts: self.gate.forbid_ai_shortcuts,
+                high_risk_paths: self.gate.high_risk_paths.clone(),
+            },
+            runners: RawRunnersToml {
+                sandbox: self.runners.sandbox,
+                timeout_multiplier: self.runners.timeout_multiplier,
+                min_timeout_ms: self.runners.min_timeout_ms,
+                max_timeout_ms: self.runners.max_timeout_ms,
+                custom: self.runners.custom.clone(),
+            },
+            architecture: RawArchitectureToml {
+                layers: self.architecture_layers.clone(),
+            },
+            skills: RawSkillsToml {
+                bindings: self.skill_bindings.clone(),
+            },
+        };
+        let body = toml::to_string_pretty(&raw).unwrap_or_default();
+        format!("# Proven Agent Control Kit Configuration\n\n{}", body)
     }
 
     pub fn load(repo_path: &Path) -> Self {

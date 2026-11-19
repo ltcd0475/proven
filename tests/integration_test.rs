@@ -3724,10 +3724,12 @@ public class TestLoyaltyEngine {
     )
     .unwrap();
 
-    let jbr_javac = std::path::Path::new(
-        r"C:\Program Files\JetBrains\PyCharm 2025.3.2.1\jbr\bin\javac.exe",
-    );
-    let javac_ok = jbr_javac.exists()
+    let java_home_javac = std::env::var_os("JAVA_HOME").map(|jh| {
+        std::path::PathBuf::from(jh)
+            .join("bin")
+            .join(if cfg!(windows) { "javac.exe" } else { "javac" })
+    });
+    let javac_ok = java_home_javac.as_ref().is_some_and(|p| p.is_file())
         || Command::new("javac")
             .arg("-version")
             .output()
@@ -5564,6 +5566,353 @@ fn test_sleep_evolve_skills_isolation_init_ci_and_mcp_doctor() {
     assert!(!test_err);
     assert_eq!(test_mcp["status"], "success");
 }
+
+#[test]
+fn test_multiline_toml_runners_config_and_dynamic_timeout() {
+    let sample = r#"
+# Project config with multiline arrays and [runners]
+[project]
+max_skill_tokens = 900
+ColdWriteBounce = false
+
+[gate]
+mode = "gradual"
+enforce_on_stop = true
+spec_before_code = true
+forbid_ai_shortcuts = true
+high_risk_paths = [
+  "src/auth/**",
+  "src/ledger/**",
+]
+
+[runners]
+sandbox = true
+timeout_multiplier = 4
+min_timeout_ms = 1200
+max_timeout_ms = 2500
+
+[runners.custom]
+python = "python -B {file}"
+
+[[architecture.layers]]
+name = "api"
+globs = [
+  "src/api/**",
+]
+forbid_imports = [
+  "sqlite3",
+]
+reason = "API delegates to store"
+"#;
+    let parsed = ProvenConfig::parse_toml(sample);
+    assert!(!parsed.project.cold_write_bounce);
+    assert_eq!(parsed.gate.mode, "gradual");
+    assert_eq!(parsed.gate.high_risk_paths, vec!["src/auth/**", "src/ledger/**"]);
+    assert_eq!(parsed.runners.min_timeout_ms, 1200);
+    assert_eq!(parsed.runners.max_timeout_ms, 2500);
+    assert_eq!(
+        parsed.runners.custom.get("python").map(String::as_str),
+        Some("python -B {file}")
+    );
+    let reparsed = ProvenConfig::parse_toml(&parsed.to_toml());
+    assert_eq!(parsed, reparsed);
+
+    // 1. Custom runner override + TIMEOUT_KILLED classification (fast baseline vs mutant hang)
+    let dir1 = tempdir().unwrap();
+    let r1 = dir1.path();
+    fs::create_dir_all(r1.join("src")).unwrap();
+    fs::create_dir_all(r1.join("tests")).unwrap();
+    let mut cfg1 = ProvenConfig::default();
+    cfg1.runners.min_timeout_ms = 1200;
+    cfg1.runners.max_timeout_ms = 8000;
+    cfg1.runners.custom.insert("python".to_string(), "python -B {file}".to_string());
+    cfg1.save(r1).unwrap();
+
+    fs::write(
+        r1.join("src/guard.py"),
+        "import time\n\ndef check_limit(n: int) -> int:\n    if n >= 10:\n        return n\n    time.sleep(9.0)\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(
+        r1.join("tests/test_guard.py"),
+        "from src.guard import check_limit\n\nassert check_limit(10) == 10\n",
+    )
+    .unwrap();
+
+    // Mutating `n >= 10` -> `n < 10` hits sleep(9.0) > mutant_timeout_ms => TIMEOUT_KILLED -> TITANIUM
+    let fast_proof = MicroMutationGate::verify_proof(
+        r1,
+        "FUNC:check_limit",
+        "tests/test_guard.py",
+        Some("src/guard.py"),
+        true,
+        1,
+        None,
+    );
+    assert_eq!(fast_proof.proof_grade, "TITANIUM", "{}", fast_proof.message);
+    let first_detail = &fast_proof.mutation_proof.as_ref().unwrap().details[0];
+    assert_eq!(first_detail.status, "killed");
+    assert!(first_detail.verdict.contains("TIMEOUT_KILLED"), "{:?}", first_detail);
+
+    // 2. INFRA_TIMEOUT separation when baseline itself exceeds half of mutant_timeout_ms
+    let dir2 = tempdir().unwrap();
+    let r2 = dir2.path();
+    fs::create_dir_all(r2.join("src")).unwrap();
+    fs::create_dir_all(r2.join("tests")).unwrap();
+    let mut cfg2 = ProvenConfig::default();
+    cfg2.runners.timeout_multiplier = 2;
+    cfg2.runners.min_timeout_ms = 2000;
+    cfg2.runners.max_timeout_ms = 4200;
+    cfg2.runners.custom.insert("python".to_string(), "python -B {file}".to_string());
+    cfg2.save(r2).unwrap();
+
+    fs::write(
+        r2.join("src/slow_op.py"),
+        "import time\n\ndef compute_slow(x: int) -> int:\n    time.sleep(2.3)\n    if x >= 5:\n        return x\n    time.sleep(2.3)\n    return 0\n",
+    )
+    .unwrap();
+    fs::write(
+        r2.join("tests/test_slow_op.py"),
+        "from src.slow_op import compute_slow\n\nassert compute_slow(5) == 5\n",
+    )
+    .unwrap();
+
+    let slow_proof = MicroMutationGate::verify_proof(
+        r2,
+        "FUNC:compute_slow",
+        "tests/test_slow_op.py",
+        Some("src/slow_op.py"),
+        true,
+        1,
+        None,
+    );
+    let mproof = slow_proof.mutation_proof.as_ref().unwrap();
+    assert_eq!(mproof.mutation_gate_status, "infra_timeout", "{}", mproof.message);
+    assert_eq!(slow_proof.proof_grade, "SILVER");
+    assert_eq!(mproof.details[0].status, "timeout");
+    assert!(mproof.details[0].verdict.contains("INFRA_TIMEOUT"));
+}
+
+#[test]
+fn test_mutation_sandbox_zero_working_tree_writes_and_parallel_safety() {
+    let dir = tempdir().unwrap();
+    let repo_root = dir.path();
+    fs::create_dir_all(repo_root.join("src")).unwrap();
+    fs::create_dir_all(repo_root.join("tests")).unwrap();
+    fs::create_dir_all(repo_root.join("node_modules/fake_pkg")).unwrap();
+    fs::write(
+        repo_root.join("node_modules/fake_pkg/marker.txt"),
+        "PRESERVE_ORIGINAL_DEPENDENCY",
+    )
+    .unwrap();
+
+    let src_path = repo_root.join("src/calculator.py");
+    let orig_src = r#"def add_fee(amount: int) -> int:
+    if amount >= 100:
+        return amount + 10
+    return amount + 1
+
+def sub_fee(amount: int) -> int:
+    if amount >= 50:
+        return amount - 5
+    return amount
+"#;
+    fs::write(&src_path, orig_src).unwrap();
+    fs::write(
+        repo_root.join("tests/test_calculator.py"),
+        r#"from src.calculator import add_fee, sub_fee
+
+def test_calc_both():
+    assert add_fee(100) == 110
+    assert add_fee(99) == 100
+    assert sub_fee(50) == 45
+    assert sub_fee(49) == 49
+"#,
+    )
+    .unwrap();
+
+    let mtime_before = fs::metadata(&src_path).unwrap().modified().unwrap();
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for target in ["FUNC:add_fee", "FUNC:sub_fee", "FUNC:add_fee", "FUNC:sub_fee"] {
+            handles.push(s.spawn(move || {
+                MicroMutationGate::verify_proof(
+                    repo_root,
+                    target,
+                    "tests/test_calculator.py",
+                    Some("src/calculator.py"),
+                    true,
+                    6,
+                    None,
+                )
+            }));
+        }
+        for h in handles {
+            let res = h.join().expect("Sandbox worker thread panicked");
+            assert_eq!(res.proof_grade, "TITANIUM", "{}", res.message);
+        }
+    });
+
+    let mtime_after = fs::metadata(&src_path).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_before, mtime_after,
+        "Sandbox mutation must perform ZERO writes to live working tree file!"
+    );
+    assert_eq!(fs::read_to_string(&src_path).unwrap(), orig_src);
+    assert_eq!(
+        fs::read_to_string(repo_root.join("node_modules/fake_pkg/marker.txt")).unwrap(),
+        "PRESERVE_ORIGINAL_DEPENDENCY",
+        "Dropping MutationSandbox directory junction must never delete original node_modules contents!"
+    );
+}
+
+#[test]
+fn test_gradual_mode_zero_bounce_auto_capture_vs_high_risk_strict() {
+    use proven::hooks::run_hook_event;
+    use proven::spec_manager::load_module_spec;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".agents/skills/order-guide")).unwrap();
+    fs::create_dir_all(root.join("src/orders")).unwrap();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(
+        root.join(".agents/skills/order-guide/SKILL.md"),
+        "---\nname: order-guide\ndescription: Order formatting guide\n---\n\n# Rules\n- Round nicely.\n",
+    )
+    .unwrap();
+
+    // Default ProvenConfig has mode = "gradual" and high_risk_paths = ["src/billing/**", ...]
+    let cfg = ProvenConfig::default();
+    assert_eq!(cfg.gate.mode, "gradual");
+    cfg.save(root).unwrap();
+
+    // 1. Ordinary file in gradual mode: Read SKILL -> PreToolUse Write must NOT block (exit 0)
+    let r_read = run_hook_event(
+        root,
+        "pre-tool",
+        r#"{"tool_name":"Read","tool_input":{"file_path":".agents/skills/order-guide/SKILL.md"}}"#,
+    );
+    assert_eq!(r_read.exit_code, 0);
+
+    let code_v1 = "def apply_fee(cents: int) -> int:\n    \"\"\"Apply flat 5 cent fee.\"\"\"\n    if cents <= 0:\n        return 0\n    return cents + 5\n";
+    let pre_payload = serde_json::json!({
+        "tool_name": "Write",
+        "tool_input": { "file_path": "src/orders/helper.py", "content": code_v1 }
+    })
+    .to_string();
+    let r_pre = run_hook_event(root, "pre-tool", &pre_payload);
+    assert_eq!(
+        r_pre.exit_code, 0,
+        "Gradual mode must NOT block ordinary files at PreToolUse: {:?}",
+        r_pre.stderr_msg
+    );
+    let pre_ctx = r_pre
+        .stdout_json
+        .as_ref()
+        .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+        .unwrap_or("");
+    assert!(pre_ctx.contains("PROVEN GRADUAL CAPTURE CONTEXT"), "{}", pre_ctx);
+
+    fs::write(root.join("src/orders/helper.py"), code_v1).unwrap();
+    let r_post = run_hook_event(root, "post-tool", &pre_payload);
+    assert_eq!(r_post.exit_code, 0);
+
+    // Draft spec must be auto-captured in docs/specs/src/orders/helper.py.spec.md
+    let captured_spec = load_module_spec(root, "src/orders/helper.py").expect("Draft spec missing");
+    assert_eq!(captured_spec.functions.len(), 1);
+    assert_eq!(captured_spec.functions[0].symbol, "apply_fee");
+    assert!(captured_spec.functions[0].is_legacy_unverified);
+
+    // Promote apply_fee to an explicit hand-written spec, add compute_bonus in code, run PostToolUse ->
+    // existing contract apply_fee must remain untouched while compute_bonus is appended as draft.
+    let up = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/orders/helper.py".to_string(),
+            symbol: "apply_fee".to_string(),
+            domain: None,
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: Vec::new(),
+            signature: "def apply_fee(cents: int) -> int".to_string(),
+            intent: "Hand-reviewed fee contract".to_string(),
+            inputs: vec!["cents: int".to_string()],
+            returns: "int".to_string(),
+            raises: None,
+            guards: vec!["cents <= 0".to_string()],
+            constants: vec!["5".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["(100) -> 105".to_string()],
+            reason: None,
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(up["status"], "success");
+
+    let code_v2 = format!("{}\ndef compute_bonus(points: int) -> int:\n    return points * 2\n", code_v1);
+    fs::write(root.join("src/orders/helper.py"), &code_v2).unwrap();
+    let post_v2 = run_hook_event(
+        root,
+        "post-tool",
+        r#"{"tool_name":"Edit","tool_input":{"file_path":"src/orders/helper.py"}}"#,
+    );
+    assert_eq!(post_v2.exit_code, 0);
+
+    let mod_v2 = load_module_spec(root, "src/orders/helper.py").unwrap();
+    assert_eq!(mod_v2.functions.len(), 2);
+    let fee_fn = mod_v2.functions.iter().find(|f| f.symbol == "apply_fee").unwrap();
+    assert!(!fee_fn.is_legacy_unverified);
+    assert_eq!(fee_fn.intent, "Hand-reviewed fee contract");
+    let bonus_fn = mod_v2.functions.iter().find(|f| f.symbol == "compute_bonus").unwrap();
+    assert!(bonus_fn.is_legacy_unverified);
+
+    // 2. high_risk_paths (`src/billing/**`) must still enforce ColdWriteBounce even in gradual mode
+    let r_bill = run_hook_event(
+        root,
+        "pre-tool",
+        r#"{"tool_name":"Write","tool_input":{"file_path":"src/billing/charge.py","content":"def charge(x: int) -> int:\n    return x\n"}}"#,
+    );
+    assert_eq!(r_bill.exit_code, 2);
+    assert!(r_bill.stderr_msg.as_deref().unwrap_or("").contains("ColdWriteBounce"));
+
+    // 3. REGRESSION_TEST_DROPPED must still block unconditionally in gradual mode
+    fs::write(
+        root.join("tests/test_helper.py"),
+        "from src.orders.helper import apply_fee\n\ndef test_apply_fee_base():\n    assert apply_fee(10) == 15\n    assert apply_fee(0) == 0\n",
+    )
+    .unwrap();
+    let p_res = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:apply_fee",
+        "tests/test_helper.py",
+        Some("src/orders/helper.py"),
+        true,
+        6,
+        None,
+    );
+    assert_eq!(p_res.proof_grade, "TITANIUM");
+
+    let drop_payload = serde_json::json!({
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": "tests/test_helper.py",
+            "content": "def test_empty():\n    assert True\n"
+        }
+    })
+    .to_string();
+    let r_drop = run_hook_event(root, "pre-tool", &drop_payload);
+    assert_eq!(r_drop.exit_code, 2);
+    assert!(
+        r_drop.stderr_msg.as_deref().unwrap_or("").contains("REGRESSION_TEST_DROPPED"),
+        "{:?}",
+        r_drop.stderr_msg
+    );
+}
+
 
 
 

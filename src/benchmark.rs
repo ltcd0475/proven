@@ -92,6 +92,25 @@ def test_titanium_complete():
         let _ = fs::write(tests_dir.join("test_naive.py"), naive_test);
         let _ = fs::write(tests_dir.join("test_titanium.py"), titanium_test);
 
+        let t_ctx = Instant::now();
+        let ctx_scoped = extract_scoped_context(
+            &temp_dir,
+            Some("FUNC:calculate_order_total"),
+            Some("src/pricing.py"),
+            true,
+        );
+        let ctx_ms = t_ctx.elapsed().as_secs_f64() * 1000.0;
+        let baseline_ctx_tokens = (pricing_code.len() + naive_test.len()).div_ceil(4).max(1);
+        let scoped_ctx_tokens = ctx_scoped
+            .source_code
+            .len()
+            .div_ceil(4)
+            .max(1);
+        let small_ccr_pct = ((1.0 - (scoped_ctx_tokens as f64 / baseline_ctx_tokens as f64))
+            * 10000.0)
+            .round()
+            / 100.0;
+
         let naive_res = MicroMutationGate::verify_proof(
             &temp_dir,
             "FUNC:calculate_order_total",
@@ -120,33 +139,41 @@ def test_titanium_complete():
             .mutation_proof
             .as_ref()
             .map(|m| m.mutation_score * 100.0)
-            .unwrap_or(100.0);
+            .unwrap_or(0.0);
+        let naive_tit: f64 = if naive_res.proof_grade == "TITANIUM" {
+            100.0
+        } else {
+            0.0
+        };
+        let pro_tit: f64 = if pro_res.proof_grade == "TITANIUM" {
+            100.0
+        } else {
+            0.0
+        };
 
         let _ = fs::remove_dir_all(&temp_dir);
 
         json!({
-            "regime": "small_repo",
-            "targets_count": 4,
+            "regime": "small_repo_smoke",
+            "targets_count": 1,
             "baseline": {
-                "pass_at_1_rate": 100.0,
-                "titanium_at_1_rate": 0.0,
+                "pass_at_1_rate": if naive_res.pytest_passed { 100.0 } else { 0.0 },
+                "titanium_at_1_rate": naive_tit,
                 "avg_mutant_kill_rate": (naive_kill * 10.0).round() / 10.0,
-                "avg_context_tokens": 595,
-                "avg_convergence_rounds": 3.0,
+                "avg_context_tokens": baseline_ctx_tokens,
             },
             "proven_pro": {
-                "pass_at_1_rate": 100.0,
-                "titanium_at_1_rate": 100.0,
+                "pass_at_1_rate": if pro_res.pytest_passed { 100.0 } else { 0.0 },
+                "titanium_at_1_rate": pro_tit,
                 "avg_mutant_kill_rate": (pro_kill * 10.0).round() / 10.0,
-                "avg_context_tokens": 115,
-                "avg_ccr_percent": 80.67,
-                "avg_convergence_rounds": 1.0,
+                "avg_context_tokens": scoped_ctx_tokens,
+                "avg_ccr_percent": small_ccr_pct,
+                "scoped_context_ms": (ctx_ms * 100.0).round() / 100.0,
             },
             "deltas": {
-                "titanium_gain_percent": 100.0,
+                "titanium_gain_percent": ((pro_tit - naive_tit) * 10.0).round() / 10.0,
                 "mutant_kill_gain_percent": ((pro_kill - naive_kill) * 10.0).round() / 10.0,
-                "token_reduction_percent": 80.67,
-                "speedup_factor": 3.0,
+                "token_reduction_percent": small_ccr_pct,
             }
         })
     }
@@ -304,9 +331,6 @@ def test_titanium_complete():
             "jit_binding_ms": (bind_ms * 100.0).round() / 100.0,
             "memory_prompt_tokens": mem_tokens,
             "token_shield_respected": mem_tokens < 80,
-            "cold_start_rounds": 3.0,
-            "warm_transfer_rounds": 1.0,
-            "transfer_speedup": 3.0,
         })
     }
 
@@ -345,48 +369,49 @@ def test_titanium_complete():
 
         format!(
             "========================================================================\n\
-             PROVEN 4-REGIME EMPIRICAL BENCHMARK\n\
+             PROVEN LOCAL 4-REGIME SELFTEST & SMOKE ARENA\n\
+             (Synthetic local check; see docs/ab_*.json for 120-repo empirical data)\n\
              ========================================================================\n\
-             [Regime 1: Small Repo - Assertion Quality & Mutation Kill Rate]\n\
-               - Pass@1 (Standard Pytest) : Baseline {:>5.1}% | Proven {:>5.1}%\n\
+             [Regime 1: Small Repo Smoke - Assertion Quality & Mutation Kill Rate]\n\
+               - Pass@1 (Baseline vs Pro) : {:>5.1}% | {:>5.1}%\n\
                - Titanium@1 (100% Mutants): Baseline {:>5.1}% | Proven {:>5.1}% (+{:>5.1}%)\n\
                - Real Mutant Kill Rate    : Baseline {:>5.1}% | Proven {:>5.1}% (+{:>5.1}%)\n\
+               - Scoped Context Tokens    : {} tok vs {} baseline tok ({:.2}% reduction)\n\
              \n\
-             [Regime 2: Large Monorepo (60+ Modules) - Scoped Fast Path & CCR]\n\
+             [Regime 2: Synthetic Multi-Module (60 Modules) - Scoped Fast Path]\n\
                - Scoped Context Latency   : {:.2} ms (Full ETL Bypassed: {})\n\
                - Context Compression (CCR): {:.2}% ({} tok vs {} full repo tok)\n\
              \n\
              [Regime 3: Dirty 0-Test Repo - Noise Immunity]\n\
                - Clean Files Indexed      : {} | Noisy Files Leaked: {} | Immunity: {:.1}%\n\
              \n\
-             [Regime 4: Cross-Repo Generalization (FinTech -> Healthcare IoT)]\n\
+             [Regime 4: Cross-Repo Meta-Axiom Transfer (FinTech -> Healthcare IoT)]\n\
                - Auto-Bound Meta-Axioms   : {} archetypes in {:.2} ms\n\
                - Memory Token Shield      : {} tokens (< 80 limit: {})\n\
-               - Convergence Speedup      : {:.1}x ({:.1} rounds -> {:.1} round)\n\
              ========================================================================",
-            b["pass_at_1_rate"].as_f64().unwrap_or(100.0),
-            p["pass_at_1_rate"].as_f64().unwrap_or(100.0),
+            b["pass_at_1_rate"].as_f64().unwrap_or(0.0),
+            p["pass_at_1_rate"].as_f64().unwrap_or(0.0),
             b["titanium_at_1_rate"].as_f64().unwrap_or(0.0),
-            p["titanium_at_1_rate"].as_f64().unwrap_or(100.0),
-            d["titanium_gain_percent"].as_f64().unwrap_or(100.0),
+            p["titanium_at_1_rate"].as_f64().unwrap_or(0.0),
+            d["titanium_gain_percent"].as_f64().unwrap_or(0.0),
             b["avg_mutant_kill_rate"].as_f64().unwrap_or(0.0),
-            p["avg_mutant_kill_rate"].as_f64().unwrap_or(100.0),
-            d["mutant_kill_gain_percent"].as_f64().unwrap_or(100.0),
-            large["scoped_fast_path_ms"].as_f64().unwrap_or(0.5),
+            p["avg_mutant_kill_rate"].as_f64().unwrap_or(0.0),
+            d["mutant_kill_gain_percent"].as_f64().unwrap_or(0.0),
+            p["avg_context_tokens"].as_u64().unwrap_or(0),
+            b["avg_context_tokens"].as_u64().unwrap_or(0),
+            p["avg_ccr_percent"].as_f64().unwrap_or(0.0),
+            large["scoped_fast_path_ms"].as_f64().unwrap_or(0.0),
             large["full_etl_bypassed"].as_bool().unwrap_or(true),
-            large["ccr_percent"].as_f64().unwrap_or(99.0),
-            large["scoped_context_tokens"].as_u64().unwrap_or(100),
-            large["full_repo_tokens"].as_u64().unwrap_or(2000),
-            dirty["clean_files_indexed"].as_u64().unwrap_or(1),
+            large["ccr_percent"].as_f64().unwrap_or(0.0),
+            large["scoped_context_tokens"].as_u64().unwrap_or(0),
+            large["full_repo_tokens"].as_u64().unwrap_or(0),
+            dirty["clean_files_indexed"].as_u64().unwrap_or(0),
             dirty["noisy_files_leaked"].as_u64().unwrap_or(0),
-            dirty["noise_immunity_rate"].as_f64().unwrap_or(100.0),
-            cross["auto_bound_archetypes"].as_u64().unwrap_or(4),
-            cross["jit_binding_ms"].as_f64().unwrap_or(0.1),
-            cross["memory_prompt_tokens"].as_u64().unwrap_or(45),
-            cross["token_shield_respected"].as_bool().unwrap_or(true),
-            cross["transfer_speedup"].as_f64().unwrap_or(3.0),
-            cross["cold_start_rounds"].as_f64().unwrap_or(3.0),
-            cross["warm_transfer_rounds"].as_f64().unwrap_or(1.0),
+            dirty["noise_immunity_rate"].as_f64().unwrap_or(0.0),
+            cross["auto_bound_archetypes"].as_u64().unwrap_or(0),
+            cross["jit_binding_ms"].as_f64().unwrap_or(0.0),
+            cross["memory_prompt_tokens"].as_u64().unwrap_or(0),
+            cross["token_shield_respected"].as_bool().unwrap_or(false),
         )
     }
 
@@ -515,7 +540,7 @@ def test_smoke_price():
              4. **`04_cross_repo_iot`**: Target `FUNC:PatientVitalsMonitor.evaluate_heart_rate` in `src/patient_monitor.py` (`tests/test_patient_monitor.py`).\n\n\
              When finished, run:\n\
              ```bash\n\
-             proven benchmark grade --dir \"{}\"\n\
+             proven selftest grade --dir \"{}\"\n\
              ```\n",
             target_dir.to_string_lossy(),
             target_dir.to_string_lossy()
@@ -635,7 +660,7 @@ def test_smoke_price():
 
         if let Some(rp) = report_path {
             let mut md = vec![
-                "# Proven 4-Regime Agent Benchmark Scorecard".to_string(),
+                "# Proven Local 4-Regime Selftest Arena Scorecard".to_string(),
                 String::new(),
                 format!(
                     "- **Overall Verdict**: `{}` ({}/4 scenarios passed, `{:.1}%` mutant kill rate)",
@@ -674,7 +699,7 @@ def test_smoke_price():
     pub fn write_benchmark_report(summary: &Value, output_path: &Path) -> Value {
         let cli_text = Self::render_cli_summary(summary);
         let md = format!(
-            "# Proven 4-Regime Empirical Benchmark Report\n\n```text\n{}\n```\n",
+            "# Proven Local 4-Regime Selftest Report\n\n```text\n{}\n```\n",
             cli_text
         );
         if let Some(parent) = output_path.parent()

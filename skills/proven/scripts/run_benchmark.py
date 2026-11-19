@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Thin CLI wrapper -> `proven benchmark`."""
+"""Thin CLI wrapper -> `proven selftest` (alias: `benchmark`)."""
 import argparse
 import json
 import sys
@@ -7,7 +7,7 @@ from _rust_bridge import run_proven
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run 4-Regime Empirical Benchmark via Proven CLI")
+    parser = argparse.ArgumentParser(description="Run Local 4-Regime Self-Test Smoke Suite via Proven CLI")
     parser.add_argument("--path", "--repo", dest="path", default=".")
     parser.add_argument("--regime", default="all", choices=["all", "small", "large", "dirty", "cross-repo"])
     parser.add_argument("--external-repo", default=None)
@@ -40,13 +40,13 @@ def main() -> int:
         return 0
 
     if args.init_arena:
-        cmd = ["benchmark", "init", "--dir", args.init_arena]
+        cmd = ["selftest", "init", "--dir", args.init_arena]
     elif args.grade_arena:
-        cmd = ["benchmark", "grade", "--dir", args.grade_arena]
+        cmd = ["selftest", "grade", "--dir", args.grade_arena]
         if args.report:
             cmd.extend(["--report", args.report])
     else:
-        cmd = ["benchmark", "run", "--path", args.path, "--regime", args.regime]
+        cmd = ["selftest", "run", "--path", args.path, "--regime", args.regime]
         if args.external_repo:
             cmd.extend(["--external-repo", args.external_repo])
         if args.report:

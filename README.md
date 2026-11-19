@@ -186,7 +186,7 @@ Every subcommand can be called directly (`proven <subcommand>`) or under `agent`
 | `proven triage` | Rank candidate files and reviewers from AST symbols and `git log` history |
 | `proven sleep` | Consolidate `.proven/memory.json` entries into `.proven/axioms.md`, `.proven/meta_axioms.json`, and optional `--evolve-skills` Local Micro-Skills |
 | `proven memory` | Manage stored failure lessons (`list`, `pin`, `consolidate`, `meta-promote`, `meta-list`) |
-| `proven benchmark` | Run built-in local self-benchmark (`run`, `init`, `grade`, `report`) |
+| `proven selftest` | Run local synthetic 4-regime smoke suite & agent arena (`run`, `init`, `grade`, `report`; alias: `benchmark`) |
 
 ---
 

@@ -187,8 +187,9 @@ enum Commands {
         #[command(subcommand)]
         sub: MemorySubcommands,
     },
-    /// Empirical 4-Regime Benchmark & Agent Challenge Arena
-    Benchmark {
+    /// Local 4-Regime Self-Test Smoke Suite & Agent Challenge Arena (alias: benchmark)
+    #[command(name = "selftest", visible_alias = "benchmark")]
+    Selftest {
         #[command(subcommand)]
         sub: BenchmarkSubcommands,
     },
@@ -920,7 +921,7 @@ fn execute_command(cmd: Commands) {
                 }
             }
         }
-        Commands::Benchmark { sub } => match sub {
+        Commands::Selftest { sub } => match sub {
             BenchmarkSubcommands::Run {
                 path,
                 regime,

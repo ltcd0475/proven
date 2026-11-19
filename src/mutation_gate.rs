@@ -6,6 +6,7 @@ use crate::ast_graph::{
     sanitize_repo_relative_path, scan_python_signature_colon, strip_python_string_prefix,
     update_triple_quote_state,
 };
+use crate::config::{ProvenConfig, RunnersConfig, ensure_proven_gitignore};
 use crate::memory_cls::GraphMemoryManager;
 use crate::models::{
     MutantEvalDetail, MutantSpec, MutationGateResult, VerifyProofResult,
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use walkdir::WalkDir;
 
 fn is_ident_byte(b: u8) -> bool {
@@ -334,9 +335,149 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static IN_PROCESS_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static SANDBOX_SEQ: AtomicU64 = AtomicU64::new(0);
+static RUNNER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Isolated temporary copy of repository source & config files so mutation testing
+/// never writes to the user's live working tree and can execute across parallel workers.
+pub struct MutationSandbox {
+    sandbox_dir: PathBuf,
+    junctions: Vec<PathBuf>,
+}
+
+impl MutationSandbox {
+    pub fn path(&self) -> &Path {
+        &self.sandbox_dir
+    }
+
+    pub fn create(repo_path: &Path) -> Result<Self, String> {
+        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let sandbox_dir = std::env::temp_dir().join(format!(
+            "proven_mut_sandbox_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        fs::create_dir_all(&sandbox_dir)
+            .map_err(|e| format!("Failed to create mutation sandbox: {}", e))?;
+
+        let skip_dirs = [
+            ".git",
+            "target",
+            ".proven",
+            "node_modules",
+            ".venv",
+            "venv",
+            "env",
+            "vendor",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".cargo",
+            "mut_target",
+            "dist",
+            ".next",
+        ];
+
+        let walker = WalkDir::new(repo_path)
+            .max_depth(16)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                if e.file_type().is_dir() {
+                    let name = e.file_name().to_string_lossy();
+                    return !skip_dirs.iter().any(|s| name.eq_ignore_ascii_case(s));
+                }
+                true
+            });
+
+        for entry in walker.flatten() {
+            if entry.file_type().is_file() {
+                if let Ok(meta) = entry.metadata()
+                    && meta.len() > 2_097_152
+                {
+                    continue;
+                }
+                if let Ok(rel) = entry.path().strip_prefix(repo_path) {
+                    let dest = sandbox_dir.join(rel);
+                    if let Some(parent) = dest.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::copy(entry.path(), &dest);
+                }
+            }
+        }
+
+        let mut junctions = Vec::new();
+        for link_name in ["node_modules", ".venv", "venv", "vendor"] {
+            let orig_dir = repo_path.join(link_name);
+            let link_dest = sandbox_dir.join(link_name);
+            if orig_dir.is_dir() && !link_dest.exists() && create_dir_link(&orig_dir, &link_dest) {
+                junctions.push(link_dest);
+            }
+        }
+
+        Ok(Self {
+            sandbox_dir,
+            junctions,
+        })
+    }
+}
+
+impl Drop for MutationSandbox {
+    fn drop(&mut self) {
+        for j in &self.junctions {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_dir(j);
+            }
+            #[cfg(not(windows))]
+            {
+                if fs::remove_file(j).is_err() {
+                    let _ = fs::remove_dir(j);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.sandbox_dir);
+    }
+}
+
+fn create_dir_link(orig_target: &Path, link_dest: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let Ok(out) = Command::new("cmd")
+            .arg("/c")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link_dest)
+            .arg(orig_target)
+            .output()
+        else {
+            return false;
+        };
+        out.status.success() && link_dest.exists()
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(orig_target, link_dest).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (orig_target, link_dest);
+        false
+    }
+}
 
 thread_local! {
     static HELD_REPO_LOCKS: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
@@ -724,6 +865,27 @@ impl MicroMutationGate {
         max_mutants: usize,
         pytest_args: Option<&str>,
     ) -> MutationGateResult {
+        Self::evaluate_mutations_internal(
+            repo_path,
+            target_id,
+            source_file,
+            test_target,
+            max_mutants,
+            pytest_args,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_mutations_internal(
+        repo_path: &Path,
+        target_id: &str,
+        source_file: &str,
+        test_target: &str,
+        max_mutants: usize,
+        pytest_args: Option<&str>,
+        baseline_ms_opt: Option<u64>,
+    ) -> MutationGateResult {
         let Some(safe_source_rel) = sanitize_repo_relative_path(repo_path, source_file) else {
             return MutationGateResult {
                 status: "error".to_string(),
@@ -742,7 +904,7 @@ impl MicroMutationGate {
             };
         };
 
-        let _repo_lock = RepoMutationLockGuard::acquire(repo_path);
+        let cfg = ProvenConfig::load(repo_path);
         let abs_source = repo_path.join(&safe_source_rel);
         let Some(original_code) = read_bounded_source_file(&abs_source) else {
             return MutationGateResult {
@@ -823,24 +985,91 @@ impl MicroMutationGate {
             };
         }
 
-        let _restore_guard = FileRestoreGuard::new(abs_source.clone(), original_code.clone());
+        let _repo_lock = if cfg.runners.sandbox {
+            None
+        } else {
+            Some(RepoMutationLockGuard::acquire(repo_path))
+        };
+        let sandbox = if cfg.runners.sandbox {
+            MutationSandbox::create(repo_path).ok()
+        } else {
+            None
+        };
+        let _restore_guard = if sandbox.is_none() {
+            Some(FileRestoreGuard::new(
+                abs_source.clone(),
+                original_code.clone(),
+            ))
+        } else {
+            None
+        };
+
+        let run_root: &Path = sandbox
+            .as_ref()
+            .map(MutationSandbox::path)
+            .unwrap_or(repo_path);
+        let mut_source_path = run_root.join(&safe_source_rel);
+
+        let baseline_ms = if let Some(ms) = baseline_ms_opt {
+            ms.max(1)
+        } else {
+            let t0 = Instant::now();
+            let _ = Self::run_test_runner_with_config(
+                run_root,
+                repo_path,
+                test_target,
+                pytest_args,
+                &cfg.runners,
+                Some(cfg.runners.max_timeout_ms),
+            );
+            (t0.elapsed().as_millis() as u64).max(1)
+        };
+        let mutant_timeout_ms = baseline_ms
+            .saturating_mul(cfg.runners.timeout_multiplier)
+            .clamp(cfg.runners.min_timeout_ms, cfg.runners.max_timeout_ms);
+
         let mut details = Vec::new();
-        let mut killed = 0;
-        let mut survived = 0;
+        let mut killed = 0usize;
+        let mut survived = 0usize;
+        let mut infra_timeouts = 0usize;
 
         for spec in specs {
-            if fs::write(&abs_source, &spec.mutated_source).is_err() {
+            if fs::write(&mut_source_path, &spec.mutated_source).is_err() {
                 continue;
             }
-            let passed = Self::run_test_runner(repo_path, test_target, pytest_args).0;
-            let _ = fs::write(&abs_source, &original_code);
+            let (passed, code, _output) = Self::run_test_runner_with_config(
+                run_root,
+                repo_path,
+                test_target,
+                pytest_args,
+                &cfg.runners,
+                Some(mutant_timeout_ms),
+            );
+            let _ = fs::write(&mut_source_path, &original_code);
 
-            let status = if !passed {
-                killed += 1;
-                "killed"
-            } else {
+            let (status, verdict) = if passed {
                 survived += 1;
-                "survived"
+                (
+                    "survived",
+                    "SURVIVED (Weak assertion: Test passed buggy code)",
+                )
+            } else if code == 124 {
+                if baseline_ms > mutant_timeout_ms / 2 {
+                    infra_timeouts += 1;
+                    (
+                        "timeout",
+                        "INFRA_TIMEOUT (Baseline near timeout ceiling; increase [runners].max_timeout_ms)",
+                    )
+                } else {
+                    killed += 1;
+                    (
+                        "killed",
+                        "TIMEOUT_KILLED (Mutant introduced hang or infinite loop)",
+                    )
+                }
+            } else {
+                killed += 1;
+                ("killed", "KILLED (Test caught the bug)")
             };
 
             details.push(MutantEvalDetail {
@@ -851,11 +1080,7 @@ impl MicroMutationGate {
                 original_code: spec.original_line,
                 mutated_code: spec.mutated_line,
                 status: status.to_string(),
-                verdict: if status == "killed" {
-                    "KILLED (Test caught the bug)".to_string()
-                } else {
-                    "SURVIVED (Weak assertion: Test passed buggy code)".to_string()
-                },
+                verdict: verdict.to_string(),
             });
         }
 
@@ -871,6 +1096,7 @@ impl MicroMutationGate {
             details.iter().find(|d| d.status == "survived")
         {
             let reflexion = CausalReflexionEngine::diagnose(target_id, first_survived);
+            let _lesson_lock = RepoMutationLockGuard::acquire(repo_path);
             let _ = GraphMemoryManager::pin_lesson_with_test(
                 repo_path,
                 target_id,
@@ -890,6 +1116,15 @@ impl MicroMutationGate {
                     first_survived.line,
                     first_survived.mutation,
                     first_survived.original_code
+                ),
+            )
+        } else if infra_timeouts > 0 {
+            (
+                "infra_timeout".to_string(),
+                "SILVER".to_string(),
+                format!(
+                    "INFRA_TIMEOUT: {}/{} mutant(s) hit timeout near baseline latency ({}ms vs {}ms cap). Increase [runners].max_timeout_ms in proven.toml.",
+                    infra_timeouts, total, baseline_ms, mutant_timeout_ms
                 ),
             )
         } else {
@@ -951,12 +1186,39 @@ impl MicroMutationGate {
                 };
             }
 
-        let _repo_lock = RepoMutationLockGuard::acquire(repo_path);
+        let cfg = ProvenConfig::load(repo_path);
+        let _repo_lock = if cfg.runners.sandbox {
+            None
+        } else {
+            Some(RepoMutationLockGuard::acquire(repo_path))
+        };
         let resolved_source =
             resolve_source_file(repo_path, target_id, source_file).unwrap_or_default();
-        let (passed, code, output) = Self::run_test_runner(repo_path, test_target, pytest_args);
+        let t0 = Instant::now();
+        let (passed, code, output) = Self::run_test_runner_with_config(
+            repo_path,
+            repo_path,
+            test_target,
+            pytest_args,
+            &cfg.runners,
+            Some(cfg.runners.max_timeout_ms),
+        );
+        let baseline_ms = (t0.elapsed().as_millis() as u64).max(1);
 
         if !passed {
+            let err_msg = if code == 124 {
+                format!(
+                    "BASELINE_TIMEOUT: Test runner exceeded {}ms ([runners].max_timeout_ms). Output: {}",
+                    cfg.runners.max_timeout_ms,
+                    output.lines().last().unwrap_or("")
+                )
+            } else {
+                format!(
+                    "Test runner failed with exit code {}. Output: {}",
+                    code,
+                    output.lines().last().unwrap_or("")
+                )
+            };
             return VerifyProofResult {
                 status: "error".to_string(),
                 track: "rust_native".to_string(),
@@ -966,11 +1228,7 @@ impl MicroMutationGate {
                 test_target: test_target.to_string(),
                 pytest_passed: false,
                 pytest_returncode: code,
-                message: format!(
-                    "Test runner failed with exit code {}. Output: {}",
-                    code,
-                    output.lines().last().unwrap_or("")
-                ),
+                message: err_msg,
                 covered_fraction: 0.0,
                 covered_lines: Vec::new(),
                 covered_line_count: 0,
@@ -1173,13 +1431,14 @@ impl MicroMutationGate {
         };
 
         if mutation_check {
-            let m_res = Self::evaluate_mutations(
+            let m_res = Self::evaluate_mutations_internal(
                 repo_path,
                 target_id,
                 &resolved_source,
                 test_target,
                 max_mutants.max(1),
                 pytest_args,
+                Some(baseline_ms),
             );
             proof_grade = m_res.proof_grade.clone();
             msg.push('\n');
@@ -1201,6 +1460,7 @@ impl MicroMutationGate {
         };
 
         if proof_status == "pass" {
+            let _ledger_lock = RepoMutationLockGuard::acquire(repo_path);
             let norm_src = crate::config::normalize_rel_path(&resolved_source);
             let fn_src_slice = matched
                 .map(|f| f.source.as_str())
@@ -1695,10 +1955,13 @@ impl MicroMutationGate {
         extra
     }
 
-    fn run_test_runner(
-        repo_path: &Path,
+    fn run_test_runner_with_config(
+        run_root: &Path,
+        config_root: &Path,
         test_target: &str,
         extra_args: Option<&str>,
+        runners_cfg: &RunnersConfig,
+        timeout_override_ms: Option<u64>,
     ) -> (bool, i32, String) {
         let trimmed_target = test_target.trim();
         let mut parts = trimmed_target.splitn(2, "::");
@@ -1708,7 +1971,7 @@ impl MicroMutationGate {
             || selector_part.contains('\0')
             || selector_part.contains('\r')
             || selector_part.contains('\n');
-        let Some(safe_file_rel) = sanitize_repo_relative_path(repo_path, file_part) else {
+        let Some(safe_file_rel) = sanitize_repo_relative_path(run_root, file_part) else {
             return (
                 false,
                 1,
@@ -1734,6 +1997,12 @@ impl MicroMutationGate {
             .and_then(|s| s.to_str())
             .unwrap_or("py")
             .to_lowercase();
+
+        let timeout_for = |default_ms: u64| -> u64 {
+            timeout_override_ms.unwrap_or_else(|| {
+                default_ms.clamp(runners_cfg.min_timeout_ms, runners_cfg.max_timeout_ms)
+            })
+        };
 
         fn run_cmd_bounded(cmd: &mut Command, timeout_ms: u64) -> (bool, i32, String) {
             use std::io::Read;
@@ -1797,42 +2066,393 @@ impl MicroMutationGate {
             }
         }
 
-        match ext.as_str() {
-            "js" | "mjs" | "cjs" => {
-                if repo_path.join("node_modules/.bin/jest").exists()
-                    || repo_path.join("node_modules/.bin/jest.cmd").exists()
-                {
-                    let mut c = Command::new("npx");
-                    c.args(["--no-install", "jest", "--", &safe_file_rel])
-                        .current_dir(repo_path);
-                    run_cmd_bounded(&mut c, 6_000)
-                } else {
-                    let mut c = Command::new("node");
-                    c.args([&safe_file_rel]).current_dir(repo_path);
-                    run_cmd_bounded(&mut c, 6_000)
+        fn resolve_on_path(bin_name: &str) -> Option<PathBuf> {
+            let path_var = std::env::var_os("PATH")?;
+            for dir in std::env::split_paths(&path_var) {
+                let direct = dir.join(bin_name);
+                if direct.is_file() {
+                    return Some(direct);
+                }
+                #[cfg(windows)]
+                if Path::new(bin_name).extension().is_none() {
+                    for suffix in [".exe", ".cmd", ".bat"] {
+                        let cand = dir.join(format!("{}{}", bin_name, suffix));
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
                 }
             }
-            "ts" | "tsx" | "jsx" => {
-                if repo_path.join("node_modules/.bin/jest").exists()
-                    || repo_path.join("node_modules/.bin/jest.cmd").exists()
+            None
+        }
+
+        fn build_resolved_command(prog: &str, args: &[String]) -> Command {
+            let prog_path = Path::new(prog);
+            let resolved = if prog_path.is_file() {
+                prog_path.to_path_buf()
+            } else if prog.contains('/') || prog.contains('\\') {
+                #[cfg(windows)]
                 {
-                    let mut c = Command::new("npx");
-                    c.args(["--no-install", "jest", "--", &safe_file_rel])
-                        .current_dir(repo_path);
-                    run_cmd_bounded(&mut c, 6_000)
+                    let mut found = None;
+                    for suffix in [".exe", ".cmd", ".bat"] {
+                        let cand = PathBuf::from(format!("{}{}", prog, suffix));
+                        if cand.is_file() {
+                            found = Some(cand);
+                            break;
+                        }
+                    }
+                    found.unwrap_or_else(|| prog_path.to_path_buf())
+                }
+                #[cfg(not(windows))]
+                {
+                    prog_path.to_path_buf()
+                }
+            } else {
+                resolve_on_path(prog).unwrap_or_else(|| prog_path.to_path_buf())
+            };
+
+            #[cfg(windows)]
+            if resolved
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            {
+                let mut c = Command::new("cmd");
+                c.arg("/c").arg(&resolved).args(args);
+                return c;
+            }
+            let mut c = Command::new(&resolved);
+            c.args(args);
+            c
+        }
+
+        fn split_shell_like_args(raw: &str) -> Vec<String> {
+            let mut tokens = Vec::new();
+            let mut cur = String::new();
+            let mut in_single = false;
+            let mut in_double = false;
+            let mut escaped = false;
+            for ch in raw.chars() {
+                if escaped {
+                    cur.push(ch);
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' && !in_single {
+                    escaped = true;
+                    continue;
+                }
+                if ch == '\'' && !in_double {
+                    in_single = !in_single;
+                    continue;
+                }
+                if ch == '"' && !in_single {
+                    in_double = !in_double;
+                    continue;
+                }
+                if ch.is_whitespace() && !in_single && !in_double {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                    continue;
+                }
+                cur.push(ch);
+            }
+            if !cur.is_empty() {
+                tokens.push(cur);
+            }
+            tokens
+        }
+
+        fn resolve_python_bin(run_root: &Path) -> String {
+            let venv_candidates = [
+                run_root.join(".venv").join("Scripts").join("python.exe"),
+                run_root.join(".venv").join("bin").join("python"),
+                run_root.join("venv").join("Scripts").join("python.exe"),
+                run_root.join("venv").join("bin").join("python"),
+            ];
+            for cand in venv_candidates {
+                if cand.is_file() {
+                    return cand.to_string_lossy().to_string();
+                }
+            }
+            if let Some(p) = resolve_on_path("python") {
+                return p.to_string_lossy().to_string();
+            }
+            if let Some(p) = resolve_on_path("python3") {
+                return p.to_string_lossy().to_string();
+            }
+            "python".to_string()
+        }
+
+        fn resolve_local_node_bin(run_root: &Path, name: &str) -> Option<PathBuf> {
+            #[cfg(windows)]
+            let candidates = [
+                run_root.join("node_modules").join(".bin").join(format!("{}.cmd", name)),
+                run_root.join("node_modules").join(".bin").join(format!("{}.exe", name)),
+                run_root.join("node_modules").join(".bin").join(name),
+            ];
+            #[cfg(not(windows))]
+            let candidates = [run_root.join("node_modules").join(".bin").join(name)];
+            candidates.into_iter().find(|p| p.is_file())
+        }
+
+        fn resolve_java_tool(tool: &str) -> String {
+            let exe_name = if cfg!(windows) {
+                format!("{}.exe", tool)
+            } else {
+                tool.to_string()
+            };
+            if let Some(jh) = std::env::var_os("JAVA_HOME") {
+                let p = PathBuf::from(jh).join("bin").join(&exe_name);
+                if p.is_file() {
+                    return p.to_string_lossy().to_string();
+                }
+            }
+            if let Some(p) = resolve_on_path(tool) {
+                return p.to_string_lossy().to_string();
+            }
+            let std_roots: &[&str] = if cfg!(windows) {
+                &[
+                    r"C:\Java",
+                    r"C:\Program Files\Java",
+                    r"C:\Program Files\Eclipse Adoptium",
+                ]
+            } else {
+                &["/usr/lib/jvm", "/Library/Java/JavaVirtualMachines"]
+            };
+            for base in std_roots {
+                if let Ok(entries) = fs::read_dir(base) {
+                    let mut dirs: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    dirs.sort();
+                    for d in dirs.into_iter().rev() {
+                        let direct = d.join("bin").join(&exe_name);
+                        if direct.is_file() {
+                            return direct.to_string_lossy().to_string();
+                        }
+                        let mac_home = d.join("Contents").join("Home").join("bin").join(&exe_name);
+                        if mac_home.is_file() {
+                            return mac_home.to_string_lossy().to_string();
+                        }
+                    }
+                }
+            }
+            tool.to_string()
+        }
+
+        fn find_csproj_near_root(run_root: &Path) -> Option<PathBuf> {
+            for entry in WalkDir::new(run_root)
+                .max_depth(3)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if entry.file_type().is_file()
+                    && entry
+                        .path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("csproj"))
+                {
+                    return Some(entry.path().to_path_buf());
+                }
+            }
+            None
+        }
+
+        fn resolve_go_bin() -> String {
+            if let Some(gr) = std::env::var_os("GOROOT") {
+                let exe = if cfg!(windows) { "go.exe" } else { "go" };
+                let p = PathBuf::from(gr).join("bin").join(exe);
+                if p.is_file() {
+                    return p.to_string_lossy().to_string();
+                }
+            }
+            if let Some(p) = resolve_on_path("go") {
+                return p.to_string_lossy().to_string();
+            }
+            let std_candidates: &[&str] = if cfg!(windows) {
+                &[r"C:\Program Files\Go\bin\go.exe"]
+            } else {
+                &["/usr/local/go/bin/go", "/opt/homebrew/bin/go"]
+            };
+            for c in std_candidates {
+                if Path::new(c).is_file() {
+                    return (*c).to_string();
+                }
+            }
+            let portable_go = std::env::temp_dir()
+                .join("go_sdk")
+                .join("go")
+                .join("bin")
+                .join(if cfg!(windows) { "go.exe" } else { "go" });
+            if portable_go.is_file() {
+                return portable_go.to_string_lossy().to_string();
+            }
+            "go".to_string()
+        }
+
+        // 1. Honor explicit [runners.custom] overrides configured in proven.toml
+        let lang_key = match ext.as_str() {
+            "py" => "python",
+            "js" | "mjs" | "cjs" => "javascript",
+            "ts" | "tsx" | "jsx" => "typescript",
+            "java" => "java",
+            "cs" => "csharp",
+            "c" => "c",
+            "cpp" | "cc" => "cpp",
+            "go" => "go",
+            "rs" => "rust",
+            _ => ext.as_str(),
+        };
+        let custom_tmpl = runners_cfg
+            .custom
+            .get(lang_key)
+            .or_else(|| runners_cfg.custom.get(ext.as_str()));
+        if let Some(tmpl) = custom_tmpl
+            && !tmpl.trim().is_empty()
+        {
+            let tokens = split_shell_like_args(tmpl);
+            if let Some((prog, raw_args)) = tokens.split_first() {
+                let is_unsafe_interp = |s: &str| {
+                    s.chars()
+                        .any(|c| matches!(c, ';' | '|' | '&' | '`' | '$'))
+                };
+                if is_unsafe_interp(&safe_file_rel) || is_unsafe_interp(selector_part) {
+                    return (
+                        false,
+                        1,
+                        "Security boundary violation: rejected unsafe placeholder substitution"
+                            .to_string(),
+                    );
+                }
+                let mut final_args: Vec<String> = Vec::with_capacity(raw_args.len() + 2);
+                let mut substituted_test = false;
+                for arg in raw_args {
+                    if arg.contains("{test}") || arg.contains("{file}") || arg.contains("{selector}") {
+                        substituted_test = true;
+                    }
+                    final_args.push(
+                        arg.replace("{test}", trimmed_target)
+                            .replace("{file}", &safe_file_rel)
+                            .replace("{selector}", selector_part),
+                    );
+                }
+                if !substituted_test {
+                    final_args.push(trimmed_target.to_string());
+                }
+                let mut cmd = build_resolved_command(prog, &final_args);
+                cmd.current_dir(run_root);
+                if lang_key == "python" {
+                    let mut py_paths = vec![run_root.to_path_buf()];
+                    let src_dir = run_root.join("src");
+                    if src_dir.is_dir() && !src_dir.join("token.py").exists() {
+                        py_paths.push(src_dir);
+                    }
+                    if let Some(existing) = std::env::var_os("PYTHONPATH") {
+                        py_paths.extend(std::env::split_paths(&existing));
+                    }
+                    if let Ok(joined) = std::env::join_paths(&py_paths) {
+                        cmd.env("PYTHONPATH", joined);
+                    }
+                    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+                }
+                return run_cmd_bounded(&mut cmd, timeout_for(runners_cfg.min_timeout_ms));
+            }
+        }
+
+        match ext.as_str() {
+            "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" => {
+                let to_ms = timeout_for(runners_cfg.min_timeout_ms);
+                let is_ts = matches!(ext.as_str(), "ts" | "tsx" | "jsx");
+                if let Some(vitest_bin) = resolve_local_node_bin(run_root, "vitest") {
+                    let mut c = build_resolved_command(
+                        &vitest_bin.to_string_lossy(),
+                        &["run".to_string(), safe_file_rel.clone()],
+                    );
+                    c.current_dir(run_root);
+                    run_cmd_bounded(&mut c, to_ms)
+                } else if let Some(jest_bin) = resolve_local_node_bin(run_root, "jest") {
+                    let mut c = build_resolved_command(
+                        &jest_bin.to_string_lossy(),
+                        &["--".to_string(), safe_file_rel.clone()],
+                    );
+                    c.current_dir(run_root);
+                    run_cmd_bounded(&mut c, to_ms)
+                } else if is_ts
+                    && let Some(tsx_bin) = resolve_local_node_bin(run_root, "tsx")
+                {
+                    let mut c = build_resolved_command(
+                        &tsx_bin.to_string_lossy(),
+                        std::slice::from_ref(&safe_file_rel),
+                    );
+                    c.current_dir(run_root);
+                    run_cmd_bounded(&mut c, to_ms)
+                } else if is_ts
+                    && let Some(ts_node_bin) = resolve_local_node_bin(run_root, "ts-node")
+                {
+                    let mut c = build_resolved_command(
+                        &ts_node_bin.to_string_lossy(),
+                        std::slice::from_ref(&safe_file_rel),
+                    );
+                    c.current_dir(run_root);
+                    run_cmd_bounded(&mut c, to_ms)
                 } else {
+                    let test_txt = fs::read_to_string(run_root.join(&safe_file_rel)).unwrap_or_default();
+                    let uses_node_test = test_txt.contains("node:test");
                     let mut c = Command::new("node");
-                    c.args([&safe_file_rel]).current_dir(repo_path);
-                    run_cmd_bounded(&mut c, 6_000)
+                    if uses_node_test {
+                        c.arg("--test");
+                    }
+                    c.arg(&safe_file_rel).current_dir(run_root);
+                    run_cmd_bounded(&mut c, to_ms)
                 }
             }
             "c" | "cpp" | "cc" => {
-                let extra_sources = Self::extract_proven_compile_sources(repo_path, &safe_file_rel);
-                let subcmd = if ext == "c" { "cc" } else { "c++" };
-                let out_exe = std::env::temp_dir()
-                    .join(format!("proven_c_test_{}.exe", std::process::id()));
-                let mut compile_cmd = Command::new("python");
-                compile_cmd.args(["-m", "ziglang", subcmd, "-O0", "-I."]);
+                if run_root.join("build").join("CTestTestfile.cmake").is_file()
+                    && resolve_on_path("ctest").is_some()
+                {
+                    let mut c = Command::new("ctest");
+                    c.args(["--test-dir", "build", "--output-on-failure"])
+                        .current_dir(run_root);
+                    return run_cmd_bounded(&mut c, timeout_for(runners_cfg.min_timeout_ms));
+                }
+
+                let extra_sources = Self::extract_proven_compile_sources(run_root, &safe_file_rel);
+                let tmp_seq = RUNNER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+                let out_exe = std::env::temp_dir().join(format!(
+                    "proven_c_test_{}_{}{}",
+                    std::process::id(),
+                    tmp_seq,
+                    exe_suffix
+                ));
+                let preferred = if ext == "c" {
+                    ["clang", "gcc"]
+                } else {
+                    ["clang++", "g++"]
+                };
+                let compiler_bin = preferred
+                    .iter()
+                    .find_map(|c| resolve_on_path(c))
+                    .map(|p| p.to_string_lossy().to_string());
+
+                let mut compile_cmd = if let Some(bin) = compiler_bin {
+                    let mut c = Command::new(bin);
+                    c.args(["-O0", "-I."]);
+                    c
+                } else {
+                    let py_bin = resolve_python_bin(run_root);
+                    let subcmd = if ext == "c" { "cc" } else { "c++" };
+                    let mut c = Command::new(py_bin);
+                    c.args(["-m", "ziglang", subcmd, "-O0", "-I."]);
+                    c
+                };
+
                 let mut inc_dirs: Vec<String> = Vec::new();
                 for src in &extra_sources {
                     if let Some(p) = Path::new(src).parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -1852,40 +2472,92 @@ impl MicroMutationGate {
                 compile_cmd
                     .arg("-o")
                     .arg(&out_exe)
-                    .current_dir(repo_path);
-                let comp_res = run_cmd_bounded(&mut compile_cmd, 20_000);
+                    .current_dir(run_root);
+                let comp_res = run_cmd_bounded(&mut compile_cmd, timeout_for(20_000));
                 if !comp_res.0 {
+                    let _ = fs::remove_file(&out_exe);
                     return comp_res;
                 }
                 let mut run_cmd = Command::new(&out_exe);
-                run_cmd.current_dir(repo_path);
-                let res = run_cmd_bounded(&mut run_cmd, 6_000);
+                run_cmd.current_dir(run_root);
+                let res = run_cmd_bounded(&mut run_cmd, timeout_for(runners_cfg.min_timeout_ms));
                 let _ = fs::remove_file(&out_exe);
                 res
             }
             "java" => {
-                let extra_sources = Self::extract_proven_compile_sources(repo_path, &safe_file_rel);
-                let jbr_bin = Path::new(r"C:\Program Files\JetBrains\PyCharm 2025.3.2.1\jbr\bin");
-                let javac_bin = if jbr_bin.join("javac.exe").exists() {
-                    jbr_bin.join("javac.exe").to_string_lossy().to_string()
-                } else {
-                    "javac".to_string()
-                };
-                let java_bin = if jbr_bin.join("java.exe").exists() {
-                    jbr_bin.join("java.exe").to_string_lossy().to_string()
-                } else {
-                    "java".to_string()
-                };
-                let out_dir = std::env::temp_dir()
-                    .join(format!("proven_java_classes_{}", std::process::id()));
+                let class_stem = Path::new(&safe_file_rel)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("AbTest");
+                let extra_sources = Self::extract_proven_compile_sources(run_root, &safe_file_rel);
+                if extra_sources.is_empty() && run_root.join("pom.xml").is_file() {
+                    let mvnw = if cfg!(windows) {
+                        run_root.join("mvnw.cmd")
+                    } else {
+                        run_root.join("mvnw")
+                    };
+                    let mvn_prog = if mvnw.is_file() {
+                        Some(mvnw.to_string_lossy().to_string())
+                    } else {
+                        resolve_on_path("mvn").map(|p| p.to_string_lossy().to_string())
+                    };
+                    if let Some(mvn) = mvn_prog {
+                        let mut c = build_resolved_command(
+                            &mvn,
+                            &[
+                                "-q".to_string(),
+                                "test".to_string(),
+                                format!("-Dtest={}", class_stem),
+                            ],
+                        );
+                        c.current_dir(run_root);
+                        return run_cmd_bounded(&mut c, timeout_for(30_000));
+                    }
+                }
+                if extra_sources.is_empty()
+                    && (run_root.join("build.gradle").is_file()
+                        || run_root.join("build.gradle.kts").is_file())
+                {
+                    let gradlew = if cfg!(windows) {
+                        run_root.join("gradlew.bat")
+                    } else {
+                        run_root.join("gradlew")
+                    };
+                    let gradle_prog = if gradlew.is_file() {
+                        Some(gradlew.to_string_lossy().to_string())
+                    } else {
+                        resolve_on_path("gradle").map(|p| p.to_string_lossy().to_string())
+                    };
+                    if let Some(gr) = gradle_prog {
+                        let mut c = build_resolved_command(
+                            &gr,
+                            &[
+                                "test".to_string(),
+                                "--tests".to_string(),
+                                format!("*{}", class_stem),
+                            ],
+                        );
+                        c.current_dir(run_root);
+                        return run_cmd_bounded(&mut c, timeout_for(30_000));
+                    }
+                }
+
+                let javac_bin = resolve_java_tool("javac");
+                let java_bin = resolve_java_tool("java");
+                let tmp_seq = RUNNER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let out_dir = std::env::temp_dir().join(format!(
+                    "proven_java_classes_{}_{}",
+                    std::process::id(),
+                    tmp_seq
+                ));
                 let _ = fs::remove_dir_all(&out_dir);
                 let _ = fs::create_dir_all(&out_dir);
 
                 let mut source_roots: Vec<String> = vec![".".to_string()];
-                if repo_path.join("src").is_dir() {
+                if run_root.join("src").is_dir() {
                     source_roots.push("src".to_string());
                 }
-                if repo_path.join("src/main/java").is_dir() {
+                if run_root.join("src/main/java").is_dir() {
                     source_roots.push("src/main/java".to_string());
                 }
                 for src in &extra_sources {
@@ -1909,8 +2581,8 @@ impl MicroMutationGate {
                 for src in &extra_sources {
                     direct_cmd.arg(src);
                 }
-                direct_cmd.current_dir(repo_path);
-                let mut comp_res = run_cmd_bounded(&mut direct_cmd, 20_000);
+                direct_cmd.current_dir(run_root);
+                let mut comp_res = run_cmd_bounded(&mut direct_cmd, timeout_for(20_000));
                 if !comp_res.0 && !source_roots.is_empty() {
                     let sep = if cfg!(windows) { ";" } else { ":" };
                     let mut fb_cmd = Command::new(&javac_bin);
@@ -1923,18 +2595,14 @@ impl MicroMutationGate {
                     for src in &extra_sources {
                         fb_cmd.arg(src);
                     }
-                    fb_cmd.current_dir(repo_path);
-                    comp_res = run_cmd_bounded(&mut fb_cmd, 20_000);
+                    fb_cmd.current_dir(run_root);
+                    comp_res = run_cmd_bounded(&mut fb_cmd, timeout_for(20_000));
                 }
                 if !comp_res.0 {
                     let _ = fs::remove_dir_all(&out_dir);
                     return comp_res;
                 }
-                let class_stem = Path::new(&safe_file_rel)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("AbTest");
-                let pkg_prefix = fs::read_to_string(repo_path.join(&safe_file_rel))
+                let pkg_prefix = fs::read_to_string(run_root.join(&safe_file_rel))
                     .ok()
                     .and_then(|txt| {
                         for line in txt.lines().take(30) {
@@ -1956,70 +2624,97 @@ impl MicroMutationGate {
                     .arg("-cp")
                     .arg(&out_dir)
                     .arg(&fqcn)
-                    .current_dir(repo_path);
-                let res = run_cmd_bounded(&mut run_cmd, 6_000);
+                    .current_dir(run_root);
+                let res = run_cmd_bounded(&mut run_cmd, timeout_for(runners_cfg.min_timeout_ms));
                 let _ = fs::remove_dir_all(&out_dir);
                 res
             }
             "cs" => {
-                let extra_sources = Self::extract_proven_compile_sources(repo_path, &safe_file_rel);
                 let class_stem = Path::new(&safe_file_rel)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("AbTest");
-                let mut paths_expr = format!("'{}'", safe_file_rel.replace('/', "\\").replace('\'', "''"));
-                for src in &extra_sources {
-                    paths_expr.push_str(&format!(
-                        ", '{}'",
-                        src.replace('/', "\\").replace('\'', "''")
-                    ));
+                if let Some(csproj) = find_csproj_near_root(run_root)
+                    && resolve_on_path("dotnet").is_some()
+                {
+                    let mut c = Command::new("dotnet");
+                    c.arg("test")
+                        .arg(csproj)
+                        .arg("--nologo")
+                        .args(["--filter", &format!("FullyQualifiedName~{}", class_stem)])
+                        .current_dir(run_root);
+                    return run_cmd_bounded(&mut c, timeout_for(30_000));
                 }
-                let ps_script = format!(
-                    "$ErrorActionPreference = 'Stop'; try {{ Add-Type -IgnoreWarnings -Path @({}); $r = [{}]::Main(); if ($r -is [int] -and $r -ne 0) {{ exit $r }} }} catch {{ Write-Error $_; exit 1 }}",
-                    paths_expr, class_stem
-                );
-                let mut run_cmd = Command::new("powershell");
-                run_cmd
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-                    .current_dir(repo_path);
-                let res = run_cmd_bounded(&mut run_cmd, 15_000);
-                if !res.0
-                    && let Some(first_src) = extra_sources.first()
-                        && let Some(parent_rel) = Path::new(first_src).parent().filter(|p| !p.as_os_str().is_empty()) {
-                            let parent_abs = repo_path.join(parent_rel);
-                            if let Ok(entries) = fs::read_dir(&parent_abs) {
-                                let mut sibs: Vec<String> = Vec::new();
-                                for ent in entries.flatten() {
-                                    let fname = ent.file_name().to_string_lossy().to_string();
-                                    if fname.ends_with(".cs")
-                                        && !fname.starts_with("AssemblyInfo")
-                                        && !fname.starts_with('_')
-                                    {
-                                        let rel_s = parent_rel.join(&fname).to_string_lossy().replace('/', "\\");
-                                        sibs.push(rel_s);
-                                    }
-                                }
-                                if sibs.len() > 1 && sibs.len() <= 35 {
-                                    let mut fb_expr = format!(
-                                        "'{}'",
-                                        safe_file_rel.replace('/', "\\").replace('\'', "''")
-                                    );
-                                    for s in &sibs {
-                                        fb_expr.push_str(&format!(", '{}'", s.replace('\'', "''")));
-                                    }
-                                    let fb_ps = format!(
-                                        "$ErrorActionPreference = 'Stop'; try {{ Add-Type -IgnoreWarnings -Path @({}); $r = [{}]::Main(); if ($r -is [int] -and $r -ne 0) {{ exit $r }} }} catch {{ Write-Error $_; exit 1 }}",
-                                        fb_expr, class_stem
-                                    );
-                                    let mut fb_cmd = Command::new("powershell");
-                                    fb_cmd
-                                        .args(["-NoProfile", "-NonInteractive", "-Command", &fb_ps])
-                                        .current_dir(repo_path);
-                                    return run_cmd_bounded(&mut fb_cmd, 15_000);
+
+                let extra_sources = Self::extract_proven_compile_sources(run_root, &safe_file_rel);
+                if cfg!(windows) {
+                    let mut paths_expr =
+                        format!("'{}'", safe_file_rel.replace('/', "\\").replace('\'', "''"));
+                    for src in &extra_sources {
+                        paths_expr.push_str(&format!(
+                            ", '{}'",
+                            src.replace('/', "\\").replace('\'', "''")
+                        ));
+                    }
+                    let ps_script = format!(
+                        "$ErrorActionPreference = 'Stop'; try {{ Add-Type -IgnoreWarnings -Path @({}); $r = [{}]::Main(); if ($r -is [int] -and $r -ne 0) {{ exit $r }} }} catch {{ Write-Error $_; exit 1 }}",
+                        paths_expr, class_stem
+                    );
+                    let mut run_cmd = Command::new("powershell");
+                    run_cmd
+                        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+                        .current_dir(run_root);
+                    let res = run_cmd_bounded(&mut run_cmd, timeout_for(15_000));
+                    if !res.0
+                        && let Some(first_src) = extra_sources.first()
+                        && let Some(parent_rel) =
+                            Path::new(first_src).parent().filter(|p| !p.as_os_str().is_empty())
+                    {
+                        let parent_abs = run_root.join(parent_rel);
+                        if let Ok(entries) = fs::read_dir(&parent_abs) {
+                            let mut sibs: Vec<String> = Vec::new();
+                            for ent in entries.flatten() {
+                                let fname = ent.file_name().to_string_lossy().to_string();
+                                if fname.ends_with(".cs")
+                                    && !fname.starts_with("AssemblyInfo")
+                                    && !fname.starts_with('_')
+                                {
+                                    let rel_s = parent_rel
+                                        .join(&fname)
+                                        .to_string_lossy()
+                                        .replace('/', "\\");
+                                    sibs.push(rel_s);
                                 }
                             }
+                            if sibs.len() > 1 && sibs.len() <= 35 {
+                                let mut fb_expr = format!(
+                                    "'{}'",
+                                    safe_file_rel.replace('/', "\\").replace('\'', "''")
+                                );
+                                for s in &sibs {
+                                    fb_expr.push_str(&format!(", '{}'", s.replace('\'', "''")));
+                                }
+                                let fb_ps = format!(
+                                    "$ErrorActionPreference = 'Stop'; try {{ Add-Type -IgnoreWarnings -Path @({}); $r = [{}]::Main(); if ($r -is [int] -and $r -ne 0) {{ exit $r }} }} catch {{ Write-Error $_; exit 1 }}",
+                                    fb_expr, class_stem
+                                );
+                                let mut fb_cmd = Command::new("powershell");
+                                fb_cmd
+                                    .args(["-NoProfile", "-NonInteractive", "-Command", &fb_ps])
+                                    .current_dir(run_root);
+                                return run_cmd_bounded(&mut fb_cmd, timeout_for(15_000));
+                            }
                         }
-                res
+                    }
+                    res
+                } else {
+                    (
+                        false,
+                        1,
+                        "No .csproj with `dotnet` SDK found for standalone C# test execution on non-Windows."
+                            .to_string(),
+                    )
+                }
             }
             "go" => {
                 let pkg_dir = Path::new(&safe_file_rel)
@@ -2028,19 +2723,11 @@ impl MicroMutationGate {
                     .filter(|s| !s.is_empty())
                     .map(|s| format!("./{}", s.replace('\\', "/")))
                     .unwrap_or_else(|| ".".to_string());
-                let portable_go = std::env::temp_dir()
-                    .join("go_sdk")
-                    .join("go")
-                    .join("bin")
-                    .join("go.exe");
-                let go_bin = if portable_go.exists() {
-                    portable_go.to_string_lossy().to_string()
-                } else {
-                    "go".to_string()
-                };
+                let go_bin = resolve_go_bin();
                 let go_cache = std::env::temp_dir().join("go_cache");
                 let go_path = std::env::temp_dir().join("go_path");
-                let go_src = fs::read_to_string(repo_path.join(&safe_file_rel)).unwrap_or_default();
+                let go_src =
+                    fs::read_to_string(run_root.join(&safe_file_rel)).unwrap_or_default();
                 let mut go_test_fns: Vec<String> = Vec::new();
                 for line in go_src.lines() {
                     let t = line.trim();
@@ -2054,7 +2741,7 @@ impl MicroMutationGate {
                 }
                 let (gomaxprocs, wants_race) =
                     Self::select_go_gomaxprocs_and_race(&go_src, extra_args);
-                let has_go_mod = repo_path.join("go.mod").exists();
+                let has_go_mod = run_root.join("go.mod").exists();
                 let run_filter = if go_test_fns.is_empty() {
                     None
                 } else {
@@ -2074,10 +2761,17 @@ impl MicroMutationGate {
                     if !has_go_mod {
                         cmd.env("GO111MODULE", "off");
                     }
-                    cmd.env("GOMAXPROCS", gomaxprocs)
-                        .env("GOCACHE", &go_cache)
-                        .env("GOPATH", &go_path)
-                        .current_dir(repo_path);
+                    cmd.env("GOMAXPROCS", gomaxprocs).current_dir(run_root);
+                    if std::env::var_os("GOCACHE").is_none() {
+                        cmd.env("GOCACHE", &go_cache);
+                    }
+                    // Preserve developer's GOPATH / GOMODCACHE on real module repos
+                    if !has_go_mod
+                        && std::env::var_os("GOPATH").is_none()
+                        && std::env::var_os("GOMODCACHE").is_none()
+                    {
+                        cmd.env("GOPATH", &go_path);
+                    }
                     cmd
                 };
 
@@ -2087,16 +2781,16 @@ impl MicroMutationGate {
                 if wants_race {
                     if GO_RACE_CGO_UNAVAILABLE.load(Ordering::Relaxed) {
                         let mut fb_cmd = build_go_cmd(false);
-                        let mut fb_res = run_cmd_bounded(&mut fb_cmd, 25_000);
+                        let mut fb_res = run_cmd_bounded(&mut fb_cmd, timeout_for(25_000));
                         fb_res.2.push_str(GO_RACE_FALLBACK_NOTE);
                         fb_res
                     } else {
                         let mut race_cmd = build_go_cmd(true);
-                        let race_res = run_cmd_bounded(&mut race_cmd, 30_000);
+                        let race_res = run_cmd_bounded(&mut race_cmd, timeout_for(30_000));
                         if !race_res.0 && Self::is_go_race_cgo_unavailable_error(&race_res.2) {
                             GO_RACE_CGO_UNAVAILABLE.store(true, Ordering::Relaxed);
                             let mut fb_cmd = build_go_cmd(false);
-                            let mut fb_res = run_cmd_bounded(&mut fb_cmd, 25_000);
+                            let mut fb_res = run_cmd_bounded(&mut fb_cmd, timeout_for(25_000));
                             fb_res.2.push_str(GO_RACE_FALLBACK_NOTE);
                             fb_res
                         } else {
@@ -2105,28 +2799,32 @@ impl MicroMutationGate {
                     }
                 } else {
                     let mut c = build_go_cmd(false);
-                    run_cmd_bounded(&mut c, 25_000)
+                    run_cmd_bounded(&mut c, timeout_for(25_000))
                 }
             }
             "rs" => {
-                if repo_path.join("Cargo.toml").exists() {
-                    let mut c_args = vec!["test".to_string(), "--quiet".to_string()];
+                let mut c_args = vec!["test".to_string(), "--quiet".to_string()];
+                if run_root.join("Cargo.toml").exists() {
                     let norm_rel = safe_file_rel.replace('\\', "/");
                     if let Some(after_tests) = norm_rel.strip_prefix("tests/") {
                         if !after_tests.contains('/')
-                            && let Some(stem) = Path::new(after_tests).file_stem().and_then(|s| s.to_str()) {
-                                c_args.push("--test".to_string());
-                                c_args.push(stem.to_string());
-                            }
+                            && let Some(stem) =
+                                Path::new(after_tests).file_stem().and_then(|s| s.to_str())
+                        {
+                            c_args.push("--test".to_string());
+                            c_args.push(stem.to_string());
+                        }
                     } else if let Some(after_crates) = norm_rel.strip_prefix("crates/") {
                         let parts: Vec<&str> = after_crates.split('/').collect();
-                        if parts.len() == 3 && parts[1] == "tests" {
+                        if parts.len() == 3
+                            && parts[1] == "tests"
+                            && let Some(stem) =
+                                Path::new(parts[2]).file_stem().and_then(|s| s.to_str())
+                        {
                             c_args.push("-p".to_string());
                             c_args.push(parts[0].to_string());
-                            if let Some(stem) = Path::new(parts[2]).file_stem().and_then(|s| s.to_str()) {
-                                c_args.push("--test".to_string());
-                                c_args.push(stem.to_string());
-                            }
+                            c_args.push("--test".to_string());
+                            c_args.push(stem.to_string());
                         }
                     }
                     if !selector_part.is_empty()
@@ -2136,27 +2834,35 @@ impl MicroMutationGate {
                     {
                         c_args.push(selector_part.to_string());
                     }
-                    let mut c = Command::new("cargo");
-                    c.args(&c_args)
-                        .env("CARGO_BUILD_JOBS", "1")
-                        .current_dir(repo_path);
-                    run_cmd_bounded(&mut c, 25_000)
-                } else {
-                    let mut c = Command::new("cargo");
-                    c.args(["test", "--quiet"])
-                        .env("CARGO_BUILD_JOBS", "1")
-                        .current_dir(repo_path);
-                    run_cmd_bounded(&mut c, 25_000)
                 }
+                let mut c = Command::new("cargo");
+                c.args(&c_args)
+                    .env("CARGO_BUILD_JOBS", "1")
+                    .current_dir(run_root);
+                if std::env::var_os("CARGO_TARGET_DIR").is_none()
+                    && (run_root != config_root || runners_cfg.sandbox)
+                {
+                    let existing_target = config_root.join("target");
+                    if existing_target.is_dir() {
+                        c.env("CARGO_TARGET_DIR", existing_target);
+                    } else {
+                        ensure_proven_gitignore(config_root);
+                        let mut_target = config_root.join(".proven").join("mut_target");
+                        let _ = fs::create_dir_all(&mut_target);
+                        c.env("CARGO_TARGET_DIR", mut_target);
+                    }
+                }
+                run_cmd_bounded(&mut c, timeout_for(25_000))
             }
             _ => {
-                let mut py_paths = vec![repo_path.to_path_buf()];
-                let src_dir = repo_path.join("src");
+                let py_bin = resolve_python_bin(run_root);
+                let mut py_paths = vec![run_root.to_path_buf()];
+                let src_dir = run_root.join("src");
                 if src_dir.is_dir() && !src_dir.join("token.py").exists() {
                     py_paths.push(src_dir);
                 }
                 let py_path_env = std::env::join_paths(&py_paths)
-                    .unwrap_or_else(|_| repo_path.as_os_str().to_os_string());
+                    .unwrap_or_else(|_| run_root.as_os_str().to_os_string());
 
                 let mut args: Vec<String> = vec![
                     "-B".to_string(),
@@ -2170,12 +2876,13 @@ impl MicroMutationGate {
                 args.push("--".to_string());
                 args.push(trimmed_target.to_string());
 
-                let mut c1 = Command::new("python");
+                let to_ms = timeout_for(runners_cfg.min_timeout_ms);
+                let mut c1 = Command::new(&py_bin);
                 c1.args(&args)
                     .env("PYTHONPATH", &py_path_env)
                     .env("PYTHONDONTWRITEBYTECODE", "1")
-                    .current_dir(repo_path);
-                let first = run_cmd_bounded(&mut c1, 6_000);
+                    .current_dir(run_root);
+                let first = run_cmd_bounded(&mut c1, to_ms);
 
                 if !first.0 && first.2.contains("PluginValidationError") {
                     let mut retry_args = vec![
@@ -2190,12 +2897,12 @@ impl MicroMutationGate {
                     retry_args.extend(sanitize_pytest_extra_args(extra_args));
                     retry_args.push("--".to_string());
                     retry_args.push(trimmed_target.to_string());
-                    let mut c2 = Command::new("python");
+                    let mut c2 = Command::new(&py_bin);
                     c2.args(&retry_args)
                         .env("PYTHONPATH", &py_path_env)
                         .env("PYTHONDONTWRITEBYTECODE", "1")
-                        .current_dir(repo_path);
-                    run_cmd_bounded(&mut c2, 6_000)
+                        .current_dir(run_root);
+                    run_cmd_bounded(&mut c2, to_ms)
                 } else {
                     first
                 }

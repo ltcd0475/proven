@@ -1597,6 +1597,118 @@ pub fn bootstrap_spec(repo_path: &Path, src_rel_path: &str) -> serde_json::Value
     })
 }
 
+/// Non-intrusive spec capture for `gate.mode = "gradual"`: creates or appends
+/// `[LEGACY_UNVERIFIED]` draft contracts only for functions not yet present in `docs/specs/`,
+/// strictly preserving any existing hand-written or verified contracts untouched.
+pub fn auto_capture_gradual_spec(repo_path: &Path, src_rel_path: &str) -> Option<String> {
+    let norm = normalize_rel_path(src_rel_path);
+    let safe_src = sanitize_repo_relative_path(repo_path, &norm)?;
+    let abs_src = repo_path.join(&safe_src);
+    let content = read_bounded_source_file(&abs_src)?;
+    let ext = abs_src.extension().and_then(|s| s.to_str())?;
+    let lang = detect_language_for_ext(ext)?;
+    let parsed_src = parse_source_content(&content, &safe_src, lang);
+
+    let candidate_fns: Vec<_> = parsed_src
+        .functions
+        .iter()
+        .filter(|f| {
+            let short = f.name.split('.').next_back().unwrap_or(&f.name);
+            !short.starts_with("test_")
+                && !matches!(short, "__init__" | "__repr__" | "main" | "fmt")
+        })
+        .collect();
+    if candidate_fns.is_empty() {
+        return None;
+    }
+
+    let cfg = ProvenConfig::load(repo_path);
+    let spec_rel = spec_file_for_source(&cfg.project.specs_dir, &safe_src);
+    let mut parsed_mod = load_module_spec(repo_path, &safe_src).unwrap_or_else(|| ParsedModuleSpec {
+        spec_file: spec_rel.clone(),
+        source_file: safe_src.clone(),
+        header: ModuleSpecHeader {
+            module_path: safe_src.clone(),
+            domain: format!("Auto-captured gradual specification for `{}`", safe_src),
+            types_and_imports: parsed_src.imports.join(", "),
+            module_invariants: String::new(),
+            env_keys: Vec::new(),
+        },
+        functions: Vec::new(),
+        validation_errors: Vec::new(),
+    });
+
+    if parsed_mod.header.types_and_imports.trim().is_empty() && !parsed_src.imports.is_empty() {
+        parsed_mod.header.types_and_imports = parsed_src.imports.join(", ");
+    }
+
+    let mut newly_added: Vec<(FunctionSpecContract, String)> = Vec::new();
+    for fn_span in candidate_fns {
+        let short = fn_span.name.split('.').next_back().unwrap_or(&fn_span.name);
+        let already_covered = parsed_mod.functions.iter().any(|existing| {
+            let ex_short = existing
+                .symbol
+                .split('.')
+                .next_back()
+                .unwrap_or(&existing.symbol);
+            existing.symbol == fn_span.name || ex_short == short
+        });
+        if already_covered {
+            continue;
+        }
+        let draft = FunctionSpecContract {
+            symbol: fn_span.name.clone(),
+            signature: fn_span.signature.clone(),
+            intent: if fn_span.docstring.trim().is_empty() {
+                format!("Auto-captured draft contract for `{}`.", fn_span.name)
+            } else {
+                fn_span
+                    .docstring
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            },
+            inputs: extract_param_placeholders_from_sig(&fn_span.signature),
+            returns: "Document expected return value".to_string(),
+            raises: String::new(),
+            guards: Vec::new(),
+            constants: Vec::new(),
+            side_effects_and_invariants: "Inspect and document side effects".to_string(),
+            canonical_cases: Vec::new(),
+            is_legacy_unverified: true,
+        };
+        let fn_sha = sha256_hex(fn_span.source.as_bytes());
+        parsed_mod.functions.push(draft.clone());
+        newly_added.push((draft, fn_sha));
+    }
+
+    if newly_added.is_empty() {
+        return None;
+    }
+
+    let md = render_module_spec_markdown(&parsed_mod);
+    let abs_spec = repo_path.join(&spec_rel);
+    if let Some(parent) = abs_spec.parent() {
+        fs::create_dir_all(parent).ok()?;
+    }
+    fs::write(&abs_spec, md).ok()?;
+
+    for (draft, fn_sha) in &newly_added {
+        let _ = record_spec_snapshot(
+            repo_path,
+            &safe_src,
+            draft,
+            Some(fn_sha.clone()),
+            "GRADUAL_DRAFT",
+            "Auto-captured draft spec in gradual mode",
+        );
+    }
+
+    Some(spec_rel)
+}
+
 fn extract_param_placeholders_from_sig(sig: &str) -> Vec<String> {
     let Some(open) = sig.find('(') else {
         return vec!["none".to_string()];
