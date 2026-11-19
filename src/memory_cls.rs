@@ -1,10 +1,12 @@
 use crate::ast_graph::{
-    is_brace_language_source, mask_brace_line, mask_python_line, strip_python_string_prefix,
-    update_triple_quote_state,
+    is_brace_language_source, mask_brace_line, mask_python_line, resolve_source_file,
+    strip_python_string_prefix, update_triple_quote_state,
 };
+use crate::config::normalize_rel_path;
 use crate::models::{AxiomEntry, LessonEntry, MetaAxiomEntry, SleepConsolidationResult};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use crate::skill_graph::{bind_skill_with_symbol, discover_skills, inspect_skills_for_target};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -38,10 +40,27 @@ impl GraphMemoryManager {
         failure_mode: &str,
         mutant_desc: &str,
     ) -> LessonEntry {
+        Self::pin_lesson_with_test(repo_path, target_id, lesson, failure_mode, mutant_desc, None)
+    }
+
+    pub fn pin_lesson_with_test(
+        repo_path: &Path,
+        target_id: &str,
+        lesson: &str,
+        failure_mode: &str,
+        mutant_desc: &str,
+        test_file: Option<&str>,
+    ) -> LessonEntry {
         let mem_path = Self::memory_file(repo_path);
         if let Some(parent) = mem_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+
+        let clean_test = test_file
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_rel_path(s.split("::").next().unwrap_or(s)))
+            .filter(|s| !s.is_empty());
 
         let mut raw_map: BTreeMap<String, Vec<LessonEntry>> = fs::read_to_string(&mem_path)
             .ok()
@@ -50,9 +69,17 @@ impl GraphMemoryManager {
 
         let entries = raw_map.entry(target_id.to_string()).or_default();
         if let Some(existing) = entries
-            .iter()
-            .find(|e| e.lesson == lesson && e.failure_mode == failure_mode)
+            .iter_mut()
+            .find(|e| e.status != "archived" && e.lesson == lesson && e.failure_mode == failure_mode)
         {
+            if existing.test_file.is_none() && clean_test.is_some() {
+                existing.test_file = clean_test;
+                let result = existing.clone();
+                if let Ok(serialized) = serde_json::to_string_pretty(&raw_map) {
+                    let _ = fs::write(&mem_path, serialized);
+                }
+                return result;
+            }
             return existing.clone();
         }
 
@@ -64,6 +91,7 @@ impl GraphMemoryManager {
             failure_mode: failure_mode.to_string(),
             mutant_desc: mutant_desc.to_string(),
             status: "active".to_string(),
+            test_file: clean_test,
         };
         entries.push(new_entry.clone());
 
@@ -71,6 +99,57 @@ impl GraphMemoryManager {
             let _ = fs::write(&mem_path, serialized);
         }
         new_entry
+    }
+
+    pub fn resolve_lessons_for_verified_pair(
+        repo_path: &Path,
+        target_id: &str,
+        short_sym: &str,
+        test_file: &str,
+    ) {
+        let mem_path = Self::memory_file(repo_path);
+        let Ok(raw) = fs::read_to_string(&mem_path) else {
+            return;
+        };
+        let Ok(mut raw_map) = serde_json::from_str::<BTreeMap<String, Vec<LessonEntry>>>(&raw)
+        else {
+            return;
+        };
+        let norm_test = normalize_rel_path(test_file.split("::").next().unwrap_or(test_file));
+        let func_sym = format!("FUNC:{}", short_sym);
+        let mut changed = false;
+
+        for (key, entries) in &mut raw_map {
+            let key_clean = key
+                .rsplit("::")
+                .next()
+                .unwrap_or(key)
+                .strip_prefix("FUNC:")
+                .unwrap_or(key.rsplit("::").next().unwrap_or(key));
+            let key_matches =
+                key == target_id || key == &func_sym || key_clean == short_sym;
+            if !key_matches {
+                continue;
+            }
+            for item in entries.iter_mut() {
+                if item.status == "resolved" || item.status == "archived" {
+                    continue;
+                }
+                let tf_matches = item
+                    .test_file
+                    .as_deref()
+                    .map(|t| normalize_rel_path(t) == norm_test)
+                    .unwrap_or(true);
+                if tf_matches {
+                    item.status = "resolved".to_string();
+                    changed = true;
+                }
+            }
+        }
+
+        if changed && let Ok(serialized) = serde_json::to_string_pretty(&raw_map) {
+            let _ = fs::write(&mem_path, serialized);
+        }
     }
 
     pub fn get_pinned_lessons(repo_path: &Path, target_id: Option<&str>) -> Vec<LessonEntry> {
@@ -81,17 +160,25 @@ impl GraphMemoryManager {
             .unwrap_or_default();
 
         if let Some(tid) = target_id {
-            if let Some(exact) = raw_map.get(tid) {
-                return exact.clone();
-            }
-            let alt = if let Some(stripped) = tid.strip_prefix("FUNC:") {
-                stripped.to_string()
+            let list = if let Some(exact) = raw_map.get(tid) {
+                exact.clone()
             } else {
-                format!("FUNC:{}", tid)
+                let alt = if let Some(stripped) = tid.strip_prefix("FUNC:") {
+                    stripped.to_string()
+                } else {
+                    format!("FUNC:{}", tid)
+                };
+                raw_map.get(&alt).cloned().unwrap_or_default()
             };
-            raw_map.get(&alt).cloned().unwrap_or_default()
+            list.into_iter()
+                .filter(|l| l.status != "archived")
+                .collect()
         } else {
-            let mut all: Vec<LessonEntry> = raw_map.into_values().flatten().collect();
+            let mut all: Vec<LessonEntry> = raw_map
+                .into_values()
+                .flatten()
+                .filter(|l| l.status != "archived")
+                .collect();
             all.sort_by(|a, b| a.id.cmp(&b.id));
             all
         }
@@ -103,13 +190,69 @@ impl GraphMemoryManager {
         force: bool,
         meta_promote: bool,
     ) -> SleepConsolidationResult {
+        Self::consolidate_axioms_with_options(repo_path, threshold, force, meta_promote, false)
+    }
+
+    fn append_learned_pitfall_idempotent(skill_md: &Path, bullet: &str) -> bool {
+        let Ok(raw) = fs::read_to_string(skill_md) else {
+            return false;
+        };
+        if raw.contains(bullet) {
+            return false;
+        }
+        let mut updated = raw.trim_end().to_string();
+        if !updated.contains("## Learned Pitfalls") {
+            updated.push_str("\n\n## Learned Pitfalls\n");
+        } else {
+            updated.push('\n');
+        }
+        updated.push_str(bullet);
+        updated.push('\n');
+        fs::write(skill_md, updated).is_ok()
+    }
+
+    fn sanitize_pitfall_slug(source_file: &str) -> String {
+        let stem = Path::new(source_file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("module")
+            .to_lowercase();
+        let clean: String = stem
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let trimmed = clean.trim_matches('-');
+        let base = if trimmed.is_empty() {
+            "module"
+        } else {
+            trimmed
+        };
+        let candidate = format!("{}-pitfalls", base);
+        if candidate == "proven-pitfalls" || candidate == "proven" {
+            "project-pitfalls".to_string()
+        } else {
+            candidate
+        }
+    }
+
+    pub fn consolidate_axioms_with_options(
+        repo_path: &Path,
+        threshold: usize,
+        force: bool,
+        meta_promote: bool,
+        evolve_skills: bool,
+    ) -> SleepConsolidationResult {
         let mem_path = Self::memory_file(repo_path);
         let mut raw_map: BTreeMap<String, Vec<LessonEntry>> = fs::read_to_string(&mem_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
-        let total_lessons: usize = raw_map.values().map(|v| v.len()).sum();
+        let total_lessons: usize = raw_map
+            .values()
+            .flatten()
+            .filter(|l| l.status != "archived")
+            .count();
         if !force && total_lessons < threshold {
             return SleepConsolidationResult {
                 status: "skipped".to_string(),
@@ -121,17 +264,25 @@ impl GraphMemoryManager {
                     "Sleep consolidation skipped: {} lessons (< threshold {}). Use --force to consolidate.",
                     total_lessons, threshold
                 ),
+                evolved_skills: Vec::new(),
             };
         }
 
         let mut by_mode: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut lesson_by_id: HashMap<String, LessonEntry> = HashMap::new();
         for lessons in raw_map.values_mut() {
             for item in lessons.iter_mut() {
-                item.status = "consolidated".to_string();
+                if item.status == "archived" {
+                    continue;
+                }
+                if item.status == "active" {
+                    item.status = "consolidated".to_string();
+                }
                 by_mode
                     .entry(item.failure_mode.clone())
                     .or_default()
                     .push(item.id.clone());
+                lesson_by_id.insert(item.id.clone(), item.clone());
             }
         }
 
@@ -147,6 +298,7 @@ impl GraphMemoryManager {
                 failure_mode: mode,
                 axiom: axiom_rule,
                 lesson_ids,
+                evolved_skill_ids: Vec::new(),
             });
         }
 
@@ -157,7 +309,119 @@ impl GraphMemoryManager {
                 axiom: "Assert exact boundary equality, state mutations, and exception contracts."
                     .to_string(),
                 lesson_ids: Vec::new(),
+                evolved_skill_ids: Vec::new(),
             });
+        }
+
+        let mut evolved_skills_out = Vec::new();
+        let mut evolved_seen = HashSet::new();
+        if evolve_skills {
+            let discovered = discover_skills(repo_path);
+            let by_id: HashMap<String, _> = discovered
+                .into_iter()
+                .map(|s| (s.info.skill_id.clone(), s))
+                .collect();
+
+            for ax in &mut axioms {
+                let mut touched_for_ax = HashSet::new();
+                for lid in &ax.lesson_ids {
+                    let Some(lesson) = lesson_by_id.get(lid) else {
+                        continue;
+                    };
+                    if lesson.mutant_desc == "JIT_META_AXIOM_BINDING" {
+                        continue;
+                    }
+                    let Some(src_file) = resolve_source_file(repo_path, &lesson.target_id, None)
+                    else {
+                        continue;
+                    };
+                    let clean_after = lesson
+                        .target_id
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&lesson.target_id);
+                    let short_sym = clean_after
+                        .strip_prefix("FUNC:")
+                        .or_else(|| clean_after.strip_prefix("CLASS:"))
+                        .unwrap_or(clean_after)
+                        .split('.')
+                        .next_back()
+                        .unwrap_or(clean_after)
+                        .to_string();
+                    if short_sym.is_empty() {
+                        continue;
+                    }
+
+                    let insp = inspect_skills_for_target(repo_path, &src_file, Some(&short_sym));
+                    let mut candidate_bound_ids: Vec<String> = Vec::new();
+                    for f_map in &insp.functions {
+                        for b in &f_map.bound_skills {
+                            candidate_bound_ids.push(b.skill_id.clone());
+                        }
+                    }
+                    for fb in &insp.file_bound_skills {
+                        candidate_bound_ids.push(fb.skill_id.clone());
+                    }
+
+                    let local_micro = candidate_bound_ids.into_iter().find_map(|sid| {
+                        let sk = by_id.get(&sid)?;
+                        let is_micro = sk.info.source_path.starts_with(".agents/skills/")
+                            && sk.tags.iter().any(|t| t.eq_ignore_ascii_case("micro-skill"))
+                            && sk.info.skill_id != "proven";
+                        if is_micro {
+                            sk.abs_path.clone().map(|p| (sid, p))
+                        } else {
+                            None
+                        }
+                    });
+
+                    let bullet = format!(
+                        "- **[{}]** (`{}`): {} *(Avoid via `{}`)*",
+                        lesson.failure_mode, short_sym, lesson.lesson, ax.axiom
+                    );
+
+                    if let Some((micro_id, abs_md)) = local_micro {
+                        let _ = Self::append_learned_pitfall_idempotent(&abs_md, &bullet);
+                        if touched_for_ax.insert(micro_id.clone()) {
+                            ax.evolved_skill_ids.push(micro_id.clone());
+                        }
+                        if evolved_seen.insert(micro_id.clone()) {
+                            evolved_skills_out.push(micro_id);
+                        }
+                    } else {
+                        let companion_slug = Self::sanitize_pitfall_slug(&src_file);
+                        let rel_skill = format!(".agents/skills/{}/SKILL.md", companion_slug);
+                        let abs_skill = repo_path.join(&rel_skill);
+                        if !abs_skill.is_file() {
+                            if let Some(parent) = abs_skill.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            let init_md = format!(
+                                "---\nname: {}\ndescription: Learned pitfalls and mutation guardrails for `{}`.\ntags:\n  - micro-skill\n---\n\n# {}\n\n## Learned Pitfalls\n{}\n",
+                                companion_slug, src_file, companion_slug, bullet
+                            );
+                            let _ = fs::write(&abs_skill, init_md);
+                        } else {
+                            let _ = Self::append_learned_pitfall_idempotent(&abs_skill, &bullet);
+                        }
+                        let sym_flag = format!("FUNC:{}", short_sym);
+                        let _ = bind_skill_with_symbol(
+                            repo_path,
+                            &companion_slug,
+                            &src_file,
+                            Some(&sym_flag),
+                            false,
+                            Some("Auto-evolved companion micro-skill via proven sleep --evolve-skills"),
+                        );
+                        if touched_for_ax.insert(companion_slug.clone()) {
+                            ax.evolved_skill_ids.push(companion_slug.clone());
+                        }
+                        if evolved_seen.insert(companion_slug.clone()) {
+                            evolved_skills_out.push(companion_slug);
+                        }
+                    }
+                }
+            }
         }
 
         let proven_dir = repo_path.join(".proven");
@@ -193,11 +457,13 @@ impl GraphMemoryManager {
             promoted_meta_axioms: promoted,
             axioms_file: md_path.to_string_lossy().to_string(),
             message: format!(
-                "Consolidated {} lessons into {} Neocortex axioms (Promoted {} Meta-Axioms).",
+                "Consolidated {} lessons into {} Neocortex axioms (Promoted {} Meta-Axioms, Evolved {} Skill(s)).",
                 total_lessons,
                 axioms.len(),
-                promoted
+                promoted,
+                evolved_skills_out.len()
             ),
+            evolved_skills: evolved_skills_out,
         }
     }
 

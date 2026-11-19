@@ -145,12 +145,13 @@ impl TriAgentArena {
         let stop_condition = if is_titanium {
             "TITANIUM_VICTORY".to_string()
         } else if round_no >= Self::MAX_ROUNDS {
-            GraphMemoryManager::pin_lesson(
+            GraphMemoryManager::pin_lesson_with_test(
                 repo_path,
                 target_id,
                 "Unresolved surviving mutants after 3 adversarial rounds; flagged as VULNERABILITY.",
                 "VULNERABILITY",
                 "MAX_ROUNDS_EXCEEDED",
+                Some(test_target),
             );
             "MAX_ROUNDS_EXCEEDED_VULNERABILITY".to_string()
         } else {

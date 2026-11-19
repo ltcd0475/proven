@@ -5,7 +5,13 @@ use proven::ast_graph::{
     sanitize_repo_relative_path, scan_repository_changes, scan_repository_changes_with_options,
 };
 use proven::benchmark::BenchmarkEngine;
+use proven::blueprint::generate_blueprint;
+use proven::code_guard::check_code_files;
+use proven::config::{ProvenConfig, SessionState, sha256_hex};
+use proven::doctor::{archive_symbol_across_graphs, run_doctor, run_doctor_with_roots};
 use proven::graph_rag::CodeGraphRAG;
+use proven::hooks::{install_ci_workflow, install_hooks, run_hook_event};
+use proven::mcp::{dispatch_mcp_tool, serve_mcp_streams};
 use proven::memory_cls::GraphMemoryManager;
 use proven::models::MutantEvalDetail;
 use proven::mutation_gate::{
@@ -14,9 +20,20 @@ use proven::mutation_gate::{
 use proven::oracle::{
     audit_changed_files_env_keys, infer_signature_invariants, is_secret_env_file,
 };
+use proven::skill_graph::{
+    add_skill_to_graph_with_roots, bind_skill_with_symbol, catalog_global_skills_with_roots,
+    create_micro_skill_with_symbol, inspect_skills_for_target, load_skill_graph_store,
+    show_skill_full, sync_skill_graph, unbind_skill_with_symbol,
+};
+use proven::spec_manager::{
+    UpsertSpecRequest, bootstrap_spec, build_unified_repo_graph, load_snapshots_for_source,
+    search_specs, show_spec, spec_diff, spec_history, upsert_spec, validate_specs_in_repo,
+};
+use proven::test_graph::load_test_graph_store;
 use std::fs;
+use std::io::{BufReader, Cursor, Write};
 use std::panic;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use tempfile::tempdir;
 
 #[test]
@@ -1383,7 +1400,7 @@ fn test_scan_fan_out_and_corrupted_memory_recovery_and_all_wrapper_schemas() {
     assert_eq!(fan_tasks.len(), 1);
     assert_eq!(fan_tasks[0]["target_id"], "FUNC:compute_discount");
 
-    // 3. All 11 Python wrapper scripts must support --schema and return valid JSON with exit code 0
+    // 3. All 17 Python wrapper scripts must support --schema and return valid JSON with exit code 0
     let scripts = [
         "scan_impact.py",
         "get_target_context.py",
@@ -1396,6 +1413,12 @@ fn test_scan_fan_out_and_corrupted_memory_recovery_and_all_wrapper_schemas() {
         "consolidate_memory.py",
         "commit_axiom.py",
         "run_benchmark.py",
+        "manage_spec.py",
+        "route_skills.py",
+        "blueprint.py",
+        "check_code.py",
+        "doctor.py",
+        "install_skill.py",
     ];
     for script in scripts {
         let out = Command::new("python")
@@ -3727,6 +3750,1822 @@ public class TestLoyaltyEngine {
         );
     }
 }
+
+#[test]
+fn test_spec_manager_8_field_validation_snapshots_diff_and_blind_context() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("docs/specs/src/billing")).unwrap();
+
+    fs::write(
+        root.join("src/billing/rebate.py"),
+        r#"def compute_partner_rebate(settled_cents: int) -> int:
+    if settled_cents < 0:
+        raise ValueError("negative")
+    if settled_cents < 10000:
+        return 0
+    return int(settled_cents * 0.15)
+"#,
+    )
+    .unwrap();
+
+    // 1. Incomplete .spec.md missing Signature, Inputs, Output & Errors, Canonical Cases must fail validation
+    fs::write(
+        root.join("docs/specs/src/billing/rebate.py.spec.md"),
+        "# Module Spec: `src/billing/rebate.py`\n## FUNC:compute_partner_rebate\n- **Intent**: Partial spec only\n",
+    )
+    .unwrap();
+    let invalid = validate_specs_in_repo(root, Some("src/billing/rebate.py"));
+    assert_eq!(invalid["passed"], false);
+    let err_blob = invalid.to_string();
+    assert!(err_blob.contains("missing `- **Signature**:"));
+    assert!(err_blob.contains("missing `- **Inputs**:"));
+    assert!(err_blob.contains("missing `- **Output & Errors**:"));
+
+    // Clear invalid partial file before structured upserts
+    fs::remove_file(root.join("docs/specs/src/billing/rebate.py.spec.md")).unwrap();
+
+    // 2. Upsert v1 and v2, test show/search/history/diff
+    let v1 = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/billing/rebate.py".to_string(),
+            symbol: "compute_partner_rebate".to_string(),
+            domain: Some("B2B Partner Rebates".to_string()),
+            types_and_imports: None,
+            module_invariants: Some("Non-negative integer cents".to_string()),
+            env_keys: vec![],
+            signature: "def compute_partner_rebate(settled_cents: int) -> int".to_string(),
+            intent: "Compute draft v1 rebate at 12%".to_string(),
+            inputs: vec!["`settled_cents: int` — paid subtotal in cents".to_string()],
+            returns: "`int` rebate cents (0 below threshold)".to_string(),
+            raises: Some("`ValueError` if settled_cents < 0".to_string()),
+            guards: vec!["settled_cents >= 0".to_string()],
+            constants: vec!["0.12".to_string(), "10000".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["(20000) -> 2400".to_string()],
+            reason: Some("Initial v1 draft".to_string()),
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(v1["status"], "success");
+    assert_eq!(v1["snapshot"]["rev"], 1);
+
+    let v2 = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/billing/rebate.py".to_string(),
+            symbol: "compute_partner_rebate".to_string(),
+            domain: Some("B2B Partner Rebates".to_string()),
+            types_and_imports: None,
+            module_invariants: Some("Non-negative integer cents".to_string()),
+            env_keys: vec![],
+            signature: "def compute_partner_rebate(settled_cents: int) -> int".to_string(),
+            intent: "Compute partner rebate at 15% gold cap above 10000 cents".to_string(),
+            inputs: vec!["`settled_cents: int` — paid subtotal in cents".to_string()],
+            returns: "`int` rebate cents (0 below threshold)".to_string(),
+            raises: Some("`ValueError` if settled_cents < 0".to_string()),
+            guards: vec!["settled_cents >= 0".to_string()],
+            constants: vec!["0.15".to_string(), "10000".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec![
+                "(20000) -> 3000".to_string(),
+                "(9999) -> 0".to_string(),
+                "(-1) -> raises ValueError".to_string(),
+            ],
+            reason: Some("Raise cap to 15% per SLA".to_string()),
+            allow_breaking: true,
+        },
+    );
+    assert_eq!(v2["status"], "success");
+    assert_eq!(v2["snapshot"]["rev"], 2);
+
+    let shown = show_spec(root, "FUNC:compute_partner_rebate", None);
+    assert_eq!(shown["status"], "success");
+    assert_eq!(shown["contract"]["returns"], "`int` rebate cents (0 below threshold)");
+
+    let found = search_specs(root, "gold cap");
+    assert_eq!(found["count"], 1);
+
+    let hist = spec_history(root, "src/billing/rebate.py::compute_partner_rebate");
+    assert_eq!(hist["count"], 2);
+
+    let diff = spec_diff(root, "src/billing/rebate.py::compute_partner_rebate", 1, 2);
+    assert!(diff["changed_field_count"].as_u64().unwrap_or(0) >= 3);
+
+    // 3. Blind context surfaces structured_spec first without exposing source_code
+    let blind_ctx = extract_scoped_context_with_options(
+        root,
+        Some("FUNC:compute_partner_rebate"),
+        Some("src/billing/rebate.py"),
+        true,
+        true,
+        None,
+    );
+    assert!(blind_ctx.source_code.is_empty());
+    assert!(blind_ctx.structured_spec.is_some());
+    assert!(!blind_ctx.discovered_specs.is_empty());
+    assert_eq!(blind_ctx.discovered_specs[0].source, "structured_spec");
+
+    // 4. Mutation verification seals snapshot as TITANIUM_VERIFIED with ast_sha256
+    fs::write(
+        root.join("tests/test_rebate.py"),
+        r#"import pytest
+from src.billing.rebate import compute_partner_rebate
+
+def test_rebate():
+    assert compute_partner_rebate(20000) == 3000
+    assert compute_partner_rebate(10000) == 1500
+    assert compute_partner_rebate(9999) == 0
+    assert compute_partner_rebate(0) == 0
+    with pytest.raises(ValueError):
+        compute_partner_rebate(-1)
+"#,
+    )
+    .unwrap();
+
+    let proof = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:compute_partner_rebate",
+        "tests/test_rebate.py",
+        Some("src/billing/rebate.py"),
+        true,
+        10,
+        None,
+    );
+    assert_eq!(proof.proof_grade, "TITANIUM", "{}", proof.message);
+
+    let snaps = load_snapshots_for_source(root, "src/billing/rebate.py");
+    let last = snaps.last().expect("sealed snapshot must exist");
+    assert_eq!(last.verification_state, "TITANIUM_VERIFIED");
+    assert_eq!(last.ast_sha256.as_ref().map(|s| s.len()), Some(64));
+}
+
+#[test]
+fn test_skill_in_graph_function_level_isolation_full_show_global_add_and_bind() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".agents/skills/sqlite-tx/scripts")).unwrap();
+    fs::create_dir_all(root.join(".agents/skills/stripe-webhook")).unwrap();
+    fs::create_dir_all(root.join(".agents/skills/pydantic-schema")).unwrap();
+    fs::create_dir_all(root.join("src/api")).unwrap();
+    fs::create_dir_all(root.join("src/service")).unwrap();
+    fs::create_dir_all(root.join("src/repo")).unwrap();
+    fs::create_dir_all(root.join("src/payments")).unwrap();
+    fs::create_dir_all(root.join("src/ledger")).unwrap();
+
+    // Large skill >1200 tokens to verify 100% zero-truncation progressive disclosure via `skill show`
+    let big_skill_md = format!(
+        "---\nname: sqlite-tx\ndescription: SQLite `sqlite3` transactional persistence rules.\ntags:\n  - sql\n  - sqlite3\n---\n\n## Rules & Constraints\n- Always use parameterized queries with `sqlite3`.\n- Wrap multi-step writes in a transaction.\n\n## Verbose Examples\n```python\n{}```\n",
+        "conn.execute('SELECT ?')\n".repeat(140)
+    );
+    fs::write(root.join(".agents/skills/sqlite-tx/SKILL.md"), &big_skill_md).unwrap();
+    fs::write(
+        root.join(".agents/skills/sqlite-tx/scripts/check_tx.py"),
+        "print('tx ok')\n",
+    )
+    .unwrap();
+
+    fs::write(
+        root.join(".agents/skills/stripe-webhook/SKILL.md"),
+        "---\nname: stripe-webhook\ndescription: Stripe webhook signature verification using `stripe` SDK.\n---\n\n## Security Rules\n- Verify Stripe-Signature header before parsing event JSON.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".agents/skills/pydantic-schema/SKILL.md"),
+        "---\nname: pydantic-schema\ndescription: Module-level `pydantic` BaseModel validation rules.\ntags:\n  - pydantic\n---\n\n## Model Rules\n- Keep BaseModel fields strictly typed.\n",
+    )
+    .unwrap();
+
+    // Single file containing module-level BaseModel outside functions + TWO different domain functions (`sqlite3` vs `stripe`)
+    fs::write(
+        root.join("src/repo/orders_repo.py"),
+        r#"import sqlite3
+import stripe
+from pydantic import BaseModel
+
+class OrderRow(BaseModel):
+    order_id: int
+
+def insert_order(order_id: int) -> int:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("SELECT ?", (order_id,))
+    return order_id
+
+def verify_webhook(payload: str, sig: str) -> bool:
+    return bool(stripe.Webhook.construct_event(payload, sig, "whsec"))
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/service/orders.py"),
+        "from src.repo.orders_repo import insert_order\n\ndef dispatch_order(order_id: int) -> int:\n    return insert_order(order_id)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/api/checkout.py"),
+        "from src.service.orders import dispatch_order\n\ndef checkout_handler(order_id: int) -> int:\n    return dispatch_order(order_id)\n",
+    )
+    .unwrap();
+
+    let sync_res = sync_skill_graph(root);
+    assert!(sync_res["skill_nodes"].as_u64().unwrap_or(0) >= 3);
+    assert!(sync_res["skill_edges"].as_u64().unwrap_or(0) >= 3);
+    assert!(
+        sync_res["contains_edges"].as_u64().unwrap_or(0) >= 2,
+        "Expected upward CONTAINS_SKILL roll-up edges on File nodes: {:?}",
+        sync_res
+    );
+
+    // 1. Intra-file per-function isolation + module-scope non-function scan + File union roll-up
+    let repo_insp = inspect_skills_for_target(root, "src/repo/orders_repo.py", None);
+    assert!(
+        repo_insp
+            .file_suggested_skills
+            .iter()
+            .any(|s| s.skill_id == "pydantic-schema" && s.scope == "module"),
+        "Module-level OrderRow(BaseModel) outside functions must surface pydantic-schema: {:?}",
+        repo_insp.file_suggested_skills
+    );
+    let insert_map = repo_insp
+        .functions
+        .iter()
+        .find(|f| f.symbol == "FUNC:insert_order")
+        .expect("insert_order must appear in function skill map");
+    assert!(
+        insert_map
+            .suggested_skills
+            .iter()
+            .any(|s| s.skill_id == "sqlite-tx" && !s.description.is_empty()),
+        "insert_order must surface sqlite-tx with description: {:?}",
+        insert_map.suggested_skills
+    );
+    assert!(
+        !insert_map
+            .suggested_skills
+            .iter()
+            .any(|s| s.skill_id == "stripe-webhook" || s.skill_id == "pydantic-schema"),
+        "insert_order must NOT inherit stripe-webhook or module pydantic-schema: {:?}",
+        insert_map.suggested_skills
+    );
+
+    let webhook_map = repo_insp
+        .functions
+        .iter()
+        .find(|f| f.symbol == "FUNC:verify_webhook")
+        .expect("verify_webhook must appear in function skill map");
+    assert!(
+        webhook_map
+            .suggested_skills
+            .iter()
+            .any(|s| s.skill_id == "stripe-webhook" && !s.description.is_empty())
+    );
+    assert!(
+        !webhook_map
+            .suggested_skills
+            .iter()
+            .any(|s| s.skill_id == "sqlite-tx" || s.skill_id == "pydantic-schema")
+    );
+
+    // File-level summary is the complete union: module-scope + all child functions, with `applies_to`
+    let sum_pyd = repo_insp
+        .all_skills_summary
+        .iter()
+        .find(|s| s.skill_id == "pydantic-schema")
+        .expect("File union summary must include module-scope pydantic-schema");
+    assert_eq!(sum_pyd.applies_to, vec!["module".to_string()]);
+    let sum_sql = repo_insp
+        .all_skills_summary
+        .iter()
+        .find(|s| s.skill_id == "sqlite-tx")
+        .expect("File union summary must include child sqlite-tx");
+    assert_eq!(sum_sql.applies_to, vec!["FUNC:insert_order".to_string()]);
+    let sum_stripe = repo_insp
+        .all_skills_summary
+        .iter()
+        .find(|s| s.skill_id == "stripe-webhook")
+        .expect("File union summary must include child stripe-webhook");
+    assert_eq!(sum_stripe.applies_to, vec!["FUNC:verify_webhook".to_string()]);
+
+    // Symbol-filtered inspect returns ONLY that function's skills
+    let sym_insp = inspect_skills_for_target(
+        root,
+        "src/repo/orders_repo.py",
+        Some("FUNC:insert_order"),
+    );
+    assert_eq!(sym_insp.functions.len(), 1);
+    assert!(
+        sym_insp
+            .all_skills_summary
+            .iter()
+            .any(|s| s.skill_id == "sqlite-tx")
+    );
+    assert!(
+        !sym_insp
+            .all_skills_summary
+            .iter()
+            .any(|s| s.skill_id == "stripe-webhook" || s.skill_id == "pydantic-schema")
+    );
+
+    // 2. 2-hop Function -> Function propagation inherits sqlite-tx WITHOUT stripe-webhook
+    let api_insp = inspect_skills_for_target(
+        root,
+        "src/api/checkout.py",
+        Some("FUNC:checkout_handler"),
+    );
+    let checkout_map = api_insp
+        .functions
+        .iter()
+        .find(|f| f.symbol == "FUNC:checkout_handler")
+        .expect("checkout_handler must appear");
+    let sqlite_hop = checkout_map
+        .suggested_skills
+        .iter()
+        .find(|s| s.skill_id == "sqlite-tx")
+        .expect("sqlite-tx must propagate 2 hops via dispatch_order -> insert_order");
+    assert_eq!(sqlite_hop.scope, "callee_hop2");
+    assert!(
+        !checkout_map
+            .suggested_skills
+            .iter()
+            .any(|s| s.skill_id == "stripe-webhook"),
+        "Unrelated sibling verify_webhook skill must NEVER leak into checkout_handler"
+    );
+
+    // 3. Step 2: `proven skill show` loads 100% untruncated SKILL.md + companion files + SessionState
+    let shown = show_skill_full(root, "sqlite-tx");
+    assert_eq!(shown["status"], "success");
+    assert_eq!(shown["full_markdown"].as_str(), Some(big_skill_md.as_str()));
+    assert!(
+        shown["companion_files"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "scripts/check_tx.py"))
+    );
+    assert!(
+        SessionState::load(root)
+            .active_read_skills
+            .contains(&"sqlite-tx".to_string())
+    );
+
+    // 4. Function-level bind/unbind & create micro-skill persisted to docs/specs/skill_graph.json
+    fs::write(
+        root.join("src/payments/hooks.py"),
+        "def handle_event(ev: dict) -> bool:\n    return True\n\ndef ping() -> str:\n    return 'pong'\n",
+    )
+    .unwrap();
+    let bind_res = bind_skill_with_symbol(
+        root,
+        "stripe-webhook",
+        "src/payments/hooks.py",
+        Some("FUNC:handle_event"),
+        false,
+        Some("Stripe webhook entrypoint"),
+    );
+    assert_eq!(bind_res["status"], "success");
+    assert!(root.join("docs/specs/skill_graph.json").exists());
+
+    let hooks_insp = inspect_skills_for_target(root, "src/payments/hooks.py", None);
+    let handle_map = hooks_insp
+        .functions
+        .iter()
+        .find(|f| f.symbol == "FUNC:handle_event")
+        .unwrap();
+    let ping_map = hooks_insp
+        .functions
+        .iter()
+        .find(|f| f.symbol == "FUNC:ping")
+        .unwrap();
+    assert!(
+        handle_map
+            .bound_skills
+            .iter()
+            .any(|b| b.skill_id == "stripe-webhook")
+    );
+    assert!(
+        !ping_map
+            .bound_skills
+            .iter()
+            .any(|b| b.skill_id == "stripe-webhook")
+    );
+
+    let unbind_res = unbind_skill_with_symbol(
+        root,
+        "stripe-webhook",
+        "src/payments/hooks.py",
+        Some("FUNC:handle_event"),
+    );
+    assert_eq!(unbind_res["removed_graph_bindings"], 1);
+
+    let created = create_micro_skill_with_symbol(
+        root,
+        "ledger-guard",
+        "Double-entry ledger constraints",
+        "src/ledger/post.py",
+        Some("FUNC:post_entry"),
+        "- Always assert sum(debits) == sum(credits).\n- Reject negative amounts.\n",
+    );
+    assert_eq!(created["status"], "success");
+    assert!(root.join(".agents/skills/ledger-guard/SKILL.md").exists());
+
+    fs::write(
+        root.join("src/ledger/post.py"),
+        "def post_entry(amount: int) -> int:\n    return amount\n",
+    )
+    .unwrap();
+    let ledger_insp =
+        inspect_skills_for_target(root, "src/ledger/post.py", Some("FUNC:post_entry"));
+    assert!(
+        ledger_insp
+            .all_skills_summary
+            .iter()
+            .any(|s| s.skill_id == "ledger-guard")
+    );
+
+    // 5. Global Skills catalog + add (lightweight global:<id> ref & --vendor) + live CLI env test
+    let global_dir_tmp = tempdir().unwrap();
+    let g_root = global_dir_tmp.path();
+    fs::create_dir_all(g_root.join("global-bq/scripts")).unwrap();
+    fs::create_dir_all(g_root.join("vendored-audit/references")).unwrap();
+    fs::write(
+        g_root.join("global-bq/SKILL.md"),
+        "---\nname: global-bq\ndescription: BigQuery SQL cost and partition guardrails.\ntags:\n  - bigquery\n---\n\n# global-bq\n- Filter on partition columns.\n",
+    )
+    .unwrap();
+    fs::write(
+        g_root.join("global-bq/scripts/bq_check.py"),
+        "print('bq ok')\n",
+    )
+    .unwrap();
+    fs::write(
+        g_root.join("vendored-audit/SKILL.md"),
+        "---\nname: vendored-audit\ndescription: Financial audit logging checklist.\n---\n\n# vendored-audit\n- Record immutable audit log.\n",
+    )
+    .unwrap();
+    fs::write(
+        g_root.join("vendored-audit/references/checklist.md"),
+        "- Always record actor_id.\n",
+    )
+    .unwrap();
+
+    let roots_vec = vec![g_root.to_path_buf()];
+    let cat = catalog_global_skills_with_roots(root, Some("bigquery"), &roots_vec);
+    assert_eq!(cat["count"], 1);
+    assert_eq!(cat["skills"][0]["skill_id"], "global-bq");
+    assert_eq!(cat["skills"][0]["already_in_graph"], false);
+
+    let add_ref = add_skill_to_graph_with_roots(
+        root,
+        "global-bq",
+        false,
+        Some("src/api/checkout.py"),
+        Some("FUNC:checkout_handler"),
+        Some("Checkout writes analytics events"),
+        &roots_vec,
+    );
+    assert_eq!(add_ref["status"], "success");
+    assert_eq!(add_ref["locator"], "global:global-bq");
+    let store = load_skill_graph_store(root);
+    assert!(
+        store
+            .registered_skills
+            .iter()
+            .any(|r| r.skill_id == "global-bq" && r.locator == "global:global-bq")
+    );
+    assert!(store.bindings.iter().any(|b| {
+        b.skill_id == "global-bq"
+            && b.target_file == "src/api/checkout.py"
+            && b.target_symbol.as_deref() == Some("FUNC:checkout_handler")
+    }));
+
+    let add_vendored = add_skill_to_graph_with_roots(
+        root,
+        "vendored-audit",
+        true,
+        Some("src/payments/hooks.py"),
+        None,
+        None,
+        &roots_vec,
+    );
+    assert_eq!(add_vendored["status"], "success");
+    assert_eq!(add_vendored["vendored"], true);
+    assert!(root.join(".agents/skills/vendored-audit/SKILL.md").exists());
+    assert!(
+        root.join(".agents/skills/vendored-audit/references/checklist.md")
+            .exists()
+    );
+
+    // Verify downward file -> function inheritance and `applies_to: ["*"]` on src/payments/hooks.py
+    let hooks_after_file_bind = inspect_skills_for_target(root, "src/payments/hooks.py", None);
+    for fn_sym in ["FUNC:handle_event", "FUNC:ping"] {
+        let fm = hooks_after_file_bind
+            .functions
+            .iter()
+            .find(|f| f.symbol == fn_sym)
+            .expect("function map present");
+        assert!(
+            fm.bound_skills.iter().any(|b| b.skill_id == "vendored-audit" && b.scope == "file"),
+            "{} must inherit file-bound vendored-audit: {:?}",
+            fn_sym,
+            fm.bound_skills
+        );
+    }
+    let audit_sum = hooks_after_file_bind
+        .all_skills_summary
+        .iter()
+        .find(|s| s.skill_id == "vendored-audit")
+        .expect("vendored-audit present in file summary");
+    assert_eq!(audit_sum.applies_to, vec!["*".to_string()]);
+
+    // Verify CLI subprocess with isolated PROVEN_GLOBAL_SKILLS_DIR
+    let cli_cat = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args(["skill", "catalog", "--query", "bigquery", "--path", ".", "--json"])
+        .current_dir(root)
+        .env("PROVEN_GLOBAL_SKILLS_DIR", g_root)
+        .output()
+        .expect("Failed to run proven skill catalog");
+    assert!(cli_cat.status.success());
+    let cli_cat_json: serde_json::Value = serde_json::from_slice(&cli_cat.stdout).unwrap();
+    assert_eq!(cli_cat_json["skills"][0]["already_in_graph"], true);
+
+    let cli_show = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args(["skill", "show", "global-bq", "--path", ".", "--json"])
+        .current_dir(root)
+        .env("PROVEN_GLOBAL_SKILLS_DIR", g_root)
+        .output()
+        .expect("Failed to run proven skill show");
+    assert!(cli_show.status.success());
+    let cli_show_json: serde_json::Value = serde_json::from_slice(&cli_show.stdout).unwrap();
+    assert_eq!(cli_show_json["status"], "success");
+    assert!(
+        cli_show_json["full_markdown"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Filter on partition columns")
+    );
+}
+
+#[test]
+fn test_blueprint_spec_lock_and_check_code_all_7_guards() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("src/api")).unwrap();
+    fs::create_dir_all(root.join("src/rust_mod")).unwrap();
+
+    fs::write(
+        root.join("proven.toml"),
+        r#"[project]
+max_skill_tokens = 800
+top_k_skills = 3
+cold_write_bounce = true
+specs_dir = "docs/specs"
+
+[gate]
+enforce_on_stop = true
+spec_before_code = true
+forbid_ai_shortcuts = true
+high_risk_paths = ["src/billing/**"]
+
+[[architecture.layers]]
+name = "api"
+globs = ["src/api/**"]
+forbid_imports = ["sqlx", "sqlite3"]
+reason = "API must not import DB drivers directly."
+"#,
+    )
+    .unwrap();
+    fs::write(root.join(".env.example"), "ALLOWED_KEY=1\n").unwrap();
+
+    // Upsert strict 8-field contract
+    let up = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/billing/ops.py".to_string(),
+            symbol: "issue_refund".to_string(),
+            domain: Some("Billing refunds".to_string()),
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: vec!["ALLOWED_KEY".to_string()],
+            signature: "def issue_refund(user: dict, cents: int) -> int".to_string(),
+            intent: "Refund user at 15% fee".to_string(),
+            inputs: vec!["user".to_string(), "cents".to_string()],
+            returns: "int".to_string(),
+            raises: Some("PermissionError".to_string()),
+            guards: vec!["not user.is_locked".to_string()],
+            constants: vec!["0.15".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["(active_user, 1000) -> 150".to_string()],
+            reason: None,
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(up["status"], "success");
+
+    // Clean initial file for sibling archetype blueprint extraction
+    fs::write(
+        root.join("src/billing/ops.py"),
+        r#"def withdraw_credit(user, cents: int) -> int:
+    if user.is_locked:
+        raise PermissionError("locked")
+    return cents
+
+def issue_refund(user: dict, cents: int) -> int:
+    if user.is_locked:
+        raise PermissionError("locked")
+    return int(cents * 0.15)
+"#,
+    )
+    .unwrap();
+
+    let bp = generate_blueprint(root, "src/billing/ops.py", Some("issue_refund"), "edit", None);
+    assert_eq!(bp.risk_tier, "HIGH");
+    assert!(bp.spec_lock_recorded);
+    assert!(
+        bp.sibling_archetype
+            .common_guards
+            .iter()
+            .any(|g| g == "is_locked")
+    );
+    assert!(bp.allowed_env_keys.contains(&"ALLOWED_KEY".to_string()));
+
+    // Now seed all 7 violation classes across ops.py, api/controller.py, and rust_mod/lib.rs
+    fs::write(
+        root.join("src/billing/ops.py"),
+        r#"import os
+
+def withdraw_credit(user, cents: int) -> int:
+    if user.is_locked:
+        raise PermissionError("locked")
+    return cents
+
+def issue_refund(cents: int, user: dict) -> str:
+    secret = os.getenv("MISSING_SECRET_SALT")
+    try:
+        # TODO: implement full refund
+        return str(int(cents * 0.20))
+    except Exception:
+        pass
+    return secret or ""
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/api/controller.py"),
+        r#"import sqlite3
+from src.billing.ops import issue_refund
+
+def handle_refund():
+    return issue_refund(100)
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/rust_mod/lib.rs"),
+        r#"pub fn parse_fee(s: &str) -> i32 {
+    s.parse::<i32>().unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ok_in_test() {
+        assert_eq!("7".parse::<i32>().unwrap(), 7);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let t0 = std::time::Instant::now();
+    let report = check_code_files(
+        root,
+        &[
+            "src/billing/ops.py".to_string(),
+            "src/api/controller.py".to_string(),
+            "src/rust_mod/lib.rs".to_string(),
+        ],
+    );
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(!report.passed);
+    assert!(
+        elapsed_ms < 2000,
+        "check_code took too long: {}ms",
+        elapsed_ms
+    );
+
+    let rule_ids: std::collections::HashSet<&str> =
+        report.violations.iter().map(|v| v.rule_id.as_str()).collect();
+    for expected_rule in [
+        "SPEC_SIGNATURE_MISMATCH",
+        "UNVERIFIED_BUSINESS_RULE",
+        "MISSING_GUARD",
+        "LAYER_VIOLATION",
+        "CALLER_SIGNATURE_BREAKAGE",
+        "ENV_CONFIG_DRIFT",
+        "AI_SHORTCUT_ANTIPATTERN",
+    ] {
+        assert!(
+            rule_ids.contains(expected_rule),
+            "Missing violation rule {} in {:?}",
+            expected_rule,
+            report.violations
+        );
+    }
+    assert!(!report.unverified_business_rules.is_empty());
+
+    // Ensure #[cfg(test)] unwrap() in src/rust_mod/lib.rs line 9 was NOT flagged
+    let rust_lines: Vec<Option<usize>> = report
+        .violations
+        .iter()
+        .filter(|v| v.file == "src/rust_mod/lib.rs" && v.rule_id == "AI_SHORTCUT_ANTIPATTERN")
+        .map(|v| v.line)
+        .collect();
+    assert_eq!(rust_lines, vec![Some(2)]);
+}
+
+#[test]
+fn test_lifecycle_hooks_cold_bounce_spec_before_code_auto_skill_edge_and_stop_gate() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".agents/skills/audit-rules")).unwrap();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(
+        root.join(".agents/skills/audit-rules/SKILL.md"),
+        "---\nname: audit-rules\ndescription: Billing audit checklist\n---\n\n## Rules\n- Multiply tier rate carefully.\n",
+    )
+    .unwrap();
+
+    ProvenConfig::default().save(root).unwrap();
+    let hook_install = install_hooks(root, "all");
+    assert!(
+        hook_install["installed_hooks"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    assert!(root.join(".claude/settings.json").exists());
+    assert!(root.join(".cursor/hooks.json").exists());
+
+    // Pre-existing sibling function on disk before editing calc_payout
+    fs::write(
+        root.join("src/billing/payout.py"),
+        "def format_label(x: int) -> str:\n    return str(x)\n",
+    )
+    .unwrap();
+
+    // 1. PreToolUse Read SKILL.md -> tracks active_read_skills
+    let read_skill_payload = r#"{"tool_name":"Read","tool_input":{"file_path":".agents/skills/audit-rules/SKILL.md"}}"#;
+    let r1 = run_hook_event(root, "pre-tool", read_skill_payload);
+    assert_eq!(r1.exit_code, 0);
+
+    // 2. Cold Write to src/billing/payout.py -> blocked once with ColdWriteBounce
+    let code_body = "def format_label(x: int) -> str:\n    return str(x)\n\ndef calc_payout(x: int) -> int:\n    if x >= 10:\n        return x * 2\n    return 0\n";
+    let write_code_payload = serde_json::json!({
+        "tool_name": "Write",
+        "tool_input": { "file_path": "src/billing/payout.py", "content": code_body }
+    })
+    .to_string();
+    let r2 = run_hook_event(root, "pre-tool", &write_code_payload);
+    assert_eq!(r2.exit_code, 2);
+    assert!(r2.stderr_msg.as_deref().unwrap_or("").contains("ColdWriteBounce"));
+
+    // 3. Retry Write without .spec.md -> blocked by Spec-Before-Code Gate
+    let r3 = run_hook_event(root, "pre-tool", &write_code_payload);
+    assert_eq!(r3.exit_code, 2);
+    assert!(
+        r3.stderr_msg
+            .as_deref()
+            .unwrap_or("")
+            .contains("SPEC-BEFORE-CODE GATE")
+    );
+
+    // 4. Write valid 8-field spec first -> PreToolUse allows, PostToolUse locks spec
+    let spec_path = "docs/specs/src/billing/payout.py.spec.md";
+    let spec_md = r#"# Module Spec: `src/billing/payout.py`
+- **Domain**: Payout math
+
+## FUNC:format_label
+- **Signature**: `def format_label(x: int) -> str`
+- **Intent**: Format integer label as string
+- **Inputs**:
+  - `x: int` — input integer
+- **Output & Errors**:
+  - **Returns**: `str` formatted value
+- **Guards**: none
+- **Constants**: none
+- **Side Effects & Invariants**: pure
+- **Canonical Cases**:
+  - `(5) -> "5"`
+
+## FUNC:calc_payout
+- **Signature**: `def calc_payout(x: int) -> int`
+- **Intent**: Double payout when x >= 10
+- **Inputs**:
+  - `x: int` — input score
+- **Output & Errors**:
+  - **Returns**: `int` doubled above threshold
+- **Guards**: none
+- **Constants**: `10`, `2`
+- **Side Effects & Invariants**: pure
+- **Canonical Cases**:
+  - `(10) -> 20`
+  - `(9) -> 0`
+"#;
+    let write_spec_payload = serde_json::json!({
+        "tool_name": "Write",
+        "tool_input": { "file_path": spec_path, "content": spec_md }
+    })
+    .to_string();
+    let r4_pre = run_hook_event(root, "pre-tool", &write_spec_payload);
+    assert_eq!(r4_pre.exit_code, 0);
+    fs::create_dir_all(root.join("docs/specs/src/billing")).unwrap();
+    fs::write(root.join(spec_path), spec_md).unwrap();
+    let r4_post = run_hook_event(root, "post-tool", &write_spec_payload);
+    assert_eq!(r4_post.exit_code, 0);
+
+    // 5. Write code -> PreToolUse & PostToolUse allow + auto-learn audit-rules ONLY on modified FUNC:calc_payout
+    let r5_pre = run_hook_event(root, "pre-tool", &write_code_payload);
+    assert_eq!(r5_pre.exit_code, 0, "{:?}", r5_pre.stderr_msg);
+    fs::write(root.join("src/billing/payout.py"), code_body).unwrap();
+    let r5_post = run_hook_event(root, "post-tool", &write_code_payload);
+    assert_eq!(r5_post.exit_code, 0);
+
+    let graph_store = load_skill_graph_store(root);
+    assert!(
+        graph_store.bindings.iter().any(|b| {
+            b.skill_id == "audit-rules"
+                && b.target_file == "src/billing/payout.py"
+                && b.target_symbol.as_deref() == Some("FUNC:calc_payout")
+                && b.source == "auto_learned"
+        }),
+        "Expected function-level auto-learned binding on FUNC:calc_payout, got {:?}",
+        graph_store.bindings
+    );
+    assert!(
+        !graph_store
+            .bindings
+            .iter()
+            .any(|b| b.target_symbol.as_deref() == Some("FUNC:format_label")),
+        "Unmodified sibling FUNC:format_label must NOT receive auto_learned skill binding"
+    );
+
+    // Verify non-blocking UNLOADED_BOUND_SKILL_ADVISORY warning when active_read_skills is cleared,
+    // and verify it clears once `show_skill_full` loads `audit-rules`.
+    let mut sess_reset = SessionState::load(root);
+    sess_reset.active_read_skills.clear();
+    sess_reset.save(root).unwrap();
+
+    let adv_report = check_code_files(root, &["src/billing/payout.py".to_string()]);
+    assert!(
+        adv_report.passed,
+        "Advisory warning must NOT fail check-code: {:?}",
+        adv_report.violations
+    );
+    assert!(
+        adv_report.violations.iter().any(|v| {
+            v.rule_id == "UNLOADED_BOUND_SKILL_ADVISORY"
+                && v.severity == "warning"
+                && v.symbol.as_deref() == Some("calc_payout")
+        }),
+        "Expected UNLOADED_BOUND_SKILL_ADVISORY on calc_payout: {:?}",
+        adv_report.violations
+    );
+
+    let loaded = show_skill_full(root, "audit-rules");
+    assert_eq!(loaded["status"], "success");
+    let clean_report = check_code_files(root, &["src/billing/payout.py".to_string()]);
+    assert!(
+        !clean_report
+            .violations
+            .iter()
+            .any(|v| v.rule_id == "UNLOADED_BOUND_SKILL_ADVISORY"),
+        "Advisory must vanish after loading audit-rules via proven skill show"
+    );
+
+    // 6. Stop gate blocks before verify-proof, then passes once verify-proof succeeds
+    let stop_before = run_hook_event(root, "stop", "{}");
+    assert_eq!(stop_before.exit_code, 2);
+
+    fs::write(
+        root.join("tests/test_payout.py"),
+        "from src.billing.payout import format_label, calc_payout\n\ndef test_calc():\n    assert format_label(5) == '5'\n    assert calc_payout(10) == 20\n    assert calc_payout(9) == 0\n",
+    )
+    .unwrap();
+    let proof_fmt = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:format_label",
+        "tests/test_payout.py",
+        Some("src/billing/payout.py"),
+        true,
+        10,
+        None,
+    );
+    assert_eq!(proof_fmt.proof_status, "pass");
+    let proof = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:calc_payout",
+        "tests/test_payout.py",
+        Some("src/billing/payout.py"),
+        true,
+        10,
+        None,
+    );
+    assert_eq!(proof.proof_grade, "TITANIUM");
+
+    let stop_after = run_hook_event(root, "stop", "{}");
+    assert_eq!(stop_after.exit_code, 0, "{:?}", stop_after.stderr_msg);
+}
+
+#[test]
+fn test_mcp_server_jsonrpc_initialize_list_and_call_tools() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/calc.py"),
+        "def add_one(n: int) -> int:\n    return n + 1\n",
+    )
+    .unwrap();
+
+    // 1. Test Content-Length framing cleanly via serve_mcp_streams
+    let req1 = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let req2 = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+    let framed_input = format!(
+        "Content-Length: {}\r\n\r\n{}Content-Length: {}\r\n\r\n{}Content-Length: {}\r\n\r\n{}",
+        req1.len(),
+        req1,
+        notif.len(),
+        notif,
+        req2.len(),
+        req2
+    );
+    let mut out_buf: Vec<u8> = Vec::new();
+    serve_mcp_streams(
+        root,
+        BufReader::new(Cursor::new(framed_input.as_bytes())),
+        &mut out_buf,
+    );
+    let out_str = String::from_utf8_lossy(&out_buf);
+    assert!(out_str.contains("Content-Length:"));
+    assert!(out_str.contains("\"protocolVersion\":\"2024-11-05\""));
+    assert!(out_str.contains("\"proven_blueprint\""));
+    assert!(out_str.contains("\"proven_spec_upsert\""));
+    assert!(out_str.contains("\"proven_inspect_skills\""));
+    assert!(out_str.contains("\"proven_show_skill\""));
+    assert!(out_str.contains("\"proven_manage_skill_graph\""));
+    assert!(out_str.contains("\"proven_check_code\""));
+
+    // 2. Test live binary `proven mcp serve` over newline-delimited stdio JSON-RPC
+    let mut child = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args(["mcp", "serve", "--path", "."])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn proven mcp serve");
+
+    {
+        let stdin = child.stdin.as_mut().expect("stdin handle");
+        let lines = [
+            json_line(1, "initialize", serde_json::json!({})),
+            json_line(
+                2,
+                "tools/call",
+                serde_json::json!({
+                    "name": "proven_spec_upsert",
+                    "arguments": {
+                        "source_file": "src/calc.py",
+                        "symbol": "add_one",
+                        "signature": "def add_one(n: int) -> int",
+                        "intent": "Increment integer by 1",
+                        "inputs": ["n: int"],
+                        "returns": "int",
+                        "constants": [],
+                        "canonical_cases": ["(1) -> 2"]
+                    }
+                }),
+            ),
+            json_line(
+                3,
+                "tools/call",
+                serde_json::json!({
+                    "name": "proven_blueprint",
+                    "arguments": { "file": "src/calc.py", "symbol": "add_one", "intent": "edit" }
+                }),
+            ),
+            json_line(
+                4,
+                "tools/call",
+                serde_json::json!({
+                    "name": "proven_check_code",
+                    "arguments": { "files": ["src/calc.py"] }
+                }),
+            ),
+            json_line(
+                5,
+                "tools/call",
+                serde_json::json!({
+                    "name": "proven_inspect_skills",
+                    "arguments": { "file": "src/calc.py", "symbol": "add_one" }
+                }),
+            ),
+        ];
+        for l in lines {
+            writeln!(stdin, "{}", l).unwrap();
+        }
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let resp_lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    assert_eq!(resp_lines.len(), 5, "Expected 5 JSON-RPC replies: {}", stdout);
+    assert_eq!(resp_lines[1]["result"]["isError"], false);
+    assert_eq!(resp_lines[2]["result"]["isError"], false);
+    assert_eq!(resp_lines[3]["result"]["isError"], false);
+    assert_eq!(resp_lines[4]["result"]["isError"], false);
+}
+
+fn json_line(id: u64, method: &str, params: serde_json::Value) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    })
+    .to_string()
+}
+
+#[test]
+fn test_test_in_graph_clean_git_arbitrary_path_and_causal_lesson_axiom_loop() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("tests/integration")).unwrap();
+
+    fs::write(
+        root.join("src/billing/rebate.py"),
+        r#"def compute_partner_rebate(settled_cents: int) -> int:
+    if settled_cents < 0:
+        raise ValueError("negative")
+    if settled_cents >= 10000:
+        return int(settled_cents * 0.15)
+    return 0
+"#,
+    )
+    .unwrap();
+
+    let custom_test_rel = "tests/integration/custom_rebate_flow.py";
+
+    // Phase 1: Failing test must NEVER write dirty PRE_VERIFIED state to test_graph.json
+    fs::write(
+        root.join(custom_test_rel),
+        r#"from src.billing.rebate import compute_partner_rebate
+
+def test_failing_case():
+    assert compute_partner_rebate(20000) == 999
+"#,
+    )
+    .unwrap();
+    let fail_res = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:compute_partner_rebate",
+        custom_test_rel,
+        Some("src/billing/rebate.py"),
+        true,
+        6,
+        None,
+    );
+    assert_eq!(fail_res.proof_status, "fail");
+    assert_eq!(fail_res.proof_grade, "FAILED");
+    assert!(!root.join("docs/specs/test_graph.json").exists());
+
+    // Phase 2: Passing weak test survives boundary mutant -> SILVER + EXPOSED_LESSON + WARNED_BY_LESSON
+    fs::write(
+        root.join(custom_test_rel),
+        r#"from src.billing.rebate import compute_partner_rebate
+
+def test_basic_gold():
+    assert compute_partner_rebate(20000) == 3000
+"#,
+    )
+    .unwrap();
+    let weak_res = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:compute_partner_rebate",
+        custom_test_rel,
+        Some("src/billing/rebate.py"),
+        true,
+        8,
+        None,
+    );
+    assert_eq!(weak_res.proof_status, "pass");
+    assert_eq!(weak_res.proof_grade, "SILVER", "{}", weak_res.message);
+
+    let lessons_after_silver = GraphMemoryManager::get_pinned_lessons(root, None);
+    assert!(
+        !lessons_after_silver.is_empty(),
+        "Expected surviving mutant to pin LessonEntry"
+    );
+    assert!(
+        lessons_after_silver
+            .iter()
+            .any(|l| l.status == "active" && l.test_file.as_deref() == Some(custom_test_rel)),
+        "Expected active lesson with test_file={}: {:?}",
+        custom_test_rel,
+        lessons_after_silver
+    );
+
+    let graph_silver = build_unified_repo_graph(root);
+    assert!(
+        graph_silver.edges.iter().any(|e| {
+            e.src == format!("TEST:{}", custom_test_rel) && e.relation == "EXPOSED_LESSON"
+        }),
+        "Expected TEST --[EXPOSED_LESSON]--> LESSON edge"
+    );
+    assert!(
+        graph_silver
+            .edges
+            .iter()
+            .any(|e| e.relation == "WARNED_BY_LESSON" && e.dst == "FUNC:compute_partner_rebate"),
+        "Expected LESSON --[WARNED_BY_LESSON]--> FUNC edge"
+    );
+
+    // Phase 3: Tighten tests -> TITANIUM closes lessons as `resolved` and updates Context routing
+    fs::write(
+        root.join(custom_test_rel),
+        r#"import pytest
+from src.billing.rebate import compute_partner_rebate
+
+def test_basic_gold():
+    assert compute_partner_rebate(20000) == 3000
+
+def test_exact_boundary_and_errors():
+    assert compute_partner_rebate(10000) == 1500
+    assert compute_partner_rebate(9999) == 0
+    assert compute_partner_rebate(0) == 0
+    with pytest.raises(ValueError):
+        compute_partner_rebate(-1)
+"#,
+    )
+    .unwrap();
+    let tit_res = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:compute_partner_rebate",
+        custom_test_rel,
+        Some("src/billing/rebate.py"),
+        true,
+        10,
+        None,
+    );
+    assert_eq!(tit_res.proof_grade, "TITANIUM", "{}", tit_res.message);
+
+    let tstore = load_test_graph_store(root);
+    assert_eq!(tstore.bindings.len(), 1);
+    let tb = &tstore.bindings[0];
+    assert_eq!(tb.test_file, custom_test_rel);
+    assert_eq!(tb.proof_grade, "TITANIUM");
+    assert_eq!(tb.mutants_killed, tb.mutants_total);
+    assert!(
+        tb.verified_test_functions
+            .iter()
+            .any(|f| f.name == "test_exact_boundary_and_errors" && f.has_assertions)
+    );
+
+    let lessons_after_tit = GraphMemoryManager::get_pinned_lessons(root, None);
+    assert!(
+        lessons_after_tit.iter().all(|l| l.status == "resolved"),
+        "Expected matching lessons to become resolved after TITANIUM: {:?}",
+        lessons_after_tit
+    );
+    let graph_after_tit = build_unified_repo_graph(root);
+    assert!(
+        !graph_after_tit
+            .edges
+            .iter()
+            .any(|e| e.relation == "WARNED_BY_LESSON"),
+        "Resolved lessons must immediately clear WARNED_BY_LESSON edges"
+    );
+
+    let ctx = extract_scoped_context_with_options(
+        root,
+        Some("FUNC:compute_partner_rebate"),
+        Some("src/billing/rebate.py"),
+        false,
+        false,
+        None,
+    );
+    assert_eq!(ctx.suggested_test_file, custom_test_rel);
+    assert_eq!(ctx.registered_test_files, vec![custom_test_rel.to_string()]);
+
+    // Phase 4: sleep --evolve-skills wires AXIOM --[CONSOLIDATED_INTO / GUIDES_TEST / EVOLVES_SKILL]-->
+    let sleep_res = GraphMemoryManager::consolidate_axioms_with_options(root, 1, true, true, true);
+    assert_eq!(sleep_res.status, "success");
+    assert!(
+        !sleep_res.evolved_skills.is_empty(),
+        "Expected companion micro-skill evolution: {:?}",
+        sleep_res
+    );
+
+    let graph_final = build_unified_repo_graph(root);
+    assert!(graph_final.nodes.values().any(|n| n.node_type == "TEST"));
+    assert!(graph_final.nodes.values().any(|n| n.node_type == "AXIOM"));
+    assert!(
+        graph_final
+            .edges
+            .iter()
+            .any(|e| e.relation == "VERIFIES_SYMBOL" && e.dst == "FUNC:compute_partner_rebate")
+    );
+    assert!(
+        !graph_final
+            .edges
+            .iter()
+            .any(|e| e.relation == "WARNED_BY_LESSON"),
+        "Resolved lessons must no longer emit active WARNED_BY_LESSON edges"
+    );
+    assert!(
+        graph_final
+            .edges
+            .iter()
+            .any(|e| e.relation == "CONSOLIDATED_INTO")
+    );
+    assert!(
+        graph_final
+            .edges
+            .iter()
+            .any(|e| e.relation == "GUIDES_TEST" && e.dst == format!("TEST:{}", custom_test_rel))
+    );
+    assert!(
+        graph_final
+            .edges
+            .iter()
+            .any(|e| e.relation == "EVOLVES_SKILL")
+    );
+}
+
+#[test]
+fn test_additive_regression_guard_legacy_exemption_and_allow_breaking() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(
+        root.join("src/orders.py"),
+        r#"def calc_total(cents: int) -> int:
+    if cents <= 0:
+        return 0
+    return int(cents * 1.1)
+"#,
+    )
+    .unwrap();
+
+    // 1. Bootstrap legacy spec -> initial upsert without --allow-breaking MUST succeed (!is_legacy_unverified exemption)
+    let boot = bootstrap_spec(root, "src/orders.py");
+    assert_eq!(boot["status"], "success");
+
+    let initial_up = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/orders.py".to_string(),
+            symbol: "calc_total".to_string(),
+            domain: Some("Orders".to_string()),
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: vec![],
+            signature: "def calc_total(cents: int) -> int".to_string(),
+            intent: "Add 10% service charge above 0".to_string(),
+            inputs: vec!["cents: int".to_string()],
+            returns: "int".to_string(),
+            raises: None,
+            guards: vec!["cents <= 0".to_string()],
+            constants: vec!["1.1".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["(100) -> 110".to_string(), "(0) -> 0".to_string()],
+            reason: Some("Promote legacy spec to 8-field contract".to_string()),
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(initial_up["status"], "success");
+
+    // 2. Silently dropping an existing Canonical Case without --allow-breaking must fail with BREAKING_SPEC_CHANGE
+    let blocked_up = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/orders.py".to_string(),
+            symbol: "calc_total".to_string(),
+            domain: None,
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: vec![],
+            signature: "def calc_total(cents: int) -> int".to_string(),
+            intent: "Add 10% service charge above 0".to_string(),
+            inputs: vec!["cents: int".to_string()],
+            returns: "int".to_string(),
+            raises: None,
+            guards: vec!["cents <= 0".to_string()],
+            constants: vec!["1.1".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["(100) -> 110".to_string()],
+            reason: None,
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(blocked_up["status"], "error");
+    assert_eq!(blocked_up["code"], "BREAKING_SPEC_CHANGE");
+
+    // 3. Certify test suite with two tests
+    fs::write(
+        root.join("tests/test_orders.py"),
+        r#"from src.orders import calc_total
+
+def test_positive():
+    assert calc_total(100) == 110
+
+def test_zero():
+    assert calc_total(0) == 0
+    assert calc_total(-1) == 0
+"#,
+    )
+    .unwrap();
+    let proof = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:calc_total",
+        "tests/test_orders.py",
+        Some("src/orders.py"),
+        true,
+        6,
+        None,
+    );
+    assert_eq!(proof.proof_grade, "TITANIUM", "{}", proof.message);
+
+    // 4. PreToolUse hook blocks silently deleting `test_zero`
+    let dropped_test_content = r#"from src.orders import calc_total
+
+def test_positive():
+    assert calc_total(100) == 110
+"#;
+    let payload_block = serde_json::json!({
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": "tests/test_orders.py",
+            "content": dropped_test_content
+        }
+    })
+    .to_string();
+    let hook_block = run_hook_event(root, "pre-tool", &payload_block);
+    assert_eq!(hook_block.exit_code, 2);
+    assert_eq!(
+        hook_block.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+        Some("REGRESSION_TEST_DROPPED")
+    );
+
+    // 5. Explicit --allow-breaking --reason updates spec to BREAKING_DRAFT and unlocks test rewrite
+    let approved_up = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/orders.py".to_string(),
+            symbol: "calc_total".to_string(),
+            domain: None,
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: vec![],
+            signature: "def calc_total(cents: int) -> int".to_string(),
+            intent: "Updated SLA".to_string(),
+            inputs: vec!["cents: int".to_string()],
+            returns: "int".to_string(),
+            raises: None,
+            guards: vec!["cents <= 0".to_string()],
+            constants: vec!["1.1".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["(100) -> 110".to_string()],
+            reason: Some("Consolidated zero boundary handling under SLA v2".to_string()),
+            allow_breaking: true,
+        },
+    );
+    assert_eq!(approved_up["status"], "success");
+    assert_eq!(approved_up["snapshot"]["verification_state"], "BREAKING_DRAFT");
+
+    let hook_allow = run_hook_event(root, "pre-tool", &payload_block);
+    assert_eq!(hook_allow.exit_code, 0);
+}
+
+#[test]
+fn test_doctor_drift_conflict_missing_global_migrate_and_archive() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let empty_global = tempdir().unwrap();
+    fs::create_dir_all(root.join(".agents/skills/mock-everything")).unwrap();
+    fs::create_dir_all(root.join(".agents/skills/real-sqlite")).unwrap();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(
+        root.join(".agents/skills/mock-everything/SKILL.md"),
+        "---\nname: mock-everything\ndescription: Mocking guide\ntags:\n  - micro-skill\n---\nAlways mock database calls in unit tests.\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".agents/skills/real-sqlite/SKILL.md"),
+        "---\nname: real-sqlite\ndescription: Real DB guide\ntags:\n  - micro-skill\n---\nNever mock internal layers; use sqlite :memory: instead.\n",
+    )
+    .unwrap();
+
+    let orig_src = r#"def calc_rebate(settled_cents: int, tier: str) -> int:
+    if settled_cents < 0:
+        raise ValueError("negative")
+    if tier == "gold" and settled_cents >= 10000:
+        return int(settled_cents * 0.15)
+    return 0
+
+def legacy_helper(flag: bool) -> int:
+    return 1 if flag else 0
+"#;
+    fs::write(root.join("src/billing/rebate.py"), orig_src).unwrap();
+
+    fs::write(
+        root.join("tests/test_rebate.py"),
+        r#"import pytest
+from src.billing.rebate import calc_rebate, legacy_helper
+
+def test_calc_rebate():
+    assert calc_rebate(20000, "gold") == 3000
+    assert calc_rebate(10000, "gold") == 1500
+    assert calc_rebate(9999, "gold") == 0
+    assert calc_rebate(20000, "silver") == 0
+    with pytest.raises(ValueError):
+        calc_rebate(-1, "gold")
+
+def test_legacy_helper():
+    assert legacy_helper(True) == 1
+    assert legacy_helper(False) == 0
+"#,
+    )
+    .unwrap();
+
+    let up_rebate = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/billing/rebate.py".to_string(),
+            symbol: "calc_rebate".to_string(),
+            domain: Some("Billing".to_string()),
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: vec![],
+            signature: "def calc_rebate(settled_cents: int, tier: str) -> int".to_string(),
+            intent: "Compute gold rebate".to_string(),
+            inputs: vec!["settled_cents: int".to_string(), "tier: str".to_string()],
+            returns: "int".to_string(),
+            raises: Some("ValueError".to_string()),
+            guards: vec!["settled_cents < 0".to_string()],
+            constants: vec!["0.15".to_string(), "10000".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["(20000, 'gold') -> 3000".to_string()],
+            reason: None,
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(up_rebate["status"], "success");
+
+    let up_legacy = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/billing/rebate.py".to_string(),
+            symbol: "legacy_helper".to_string(),
+            domain: None,
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: vec![],
+            signature: "def legacy_helper(flag: bool) -> int".to_string(),
+            intent: "Legacy toggle".to_string(),
+            inputs: vec!["flag: bool".to_string()],
+            returns: "int".to_string(),
+            raises: None,
+            guards: vec![],
+            constants: vec![],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["(True) -> 1".to_string()],
+            reason: None,
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(up_legacy["status"], "success");
+
+    assert_eq!(
+        bind_skill_with_symbol(
+            root,
+            "mock-everything",
+            "src/billing/rebate.py",
+            Some("FUNC:calc_rebate"),
+            false,
+            None,
+        )["status"],
+        "success"
+    );
+    assert_eq!(
+        bind_skill_with_symbol(
+            root,
+            "real-sqlite",
+            "src/billing/rebate.py",
+            Some("FUNC:calc_rebate"),
+            false,
+            None,
+        )["status"],
+        "success"
+    );
+
+    // Register a missing global skill in docs/specs/skill_graph.json
+    let mut sk_store = load_skill_graph_store(root);
+    sk_store.registered_skills.push(proven::skill_graph::RegisteredSkillRef {
+        skill_id: "uninstalled-stripe-pack".to_string(),
+        locator: "global:uninstalled-stripe-pack".to_string(),
+        description_hint: "Missing global pack".to_string(),
+        added_at_utc: "2026-11-18T00:00:00Z".to_string(),
+    });
+    proven::skill_graph::save_skill_graph_store(root, &sk_store).unwrap();
+
+    // Verify both functions at TITANIUM and pin a lesson for calc_rebate
+    let p1 = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:calc_rebate",
+        "tests/test_rebate.py",
+        Some("src/billing/rebate.py"),
+        true,
+        8,
+        None,
+    );
+    assert_eq!(p1.proof_grade, "TITANIUM", "{}", p1.message);
+    let p2 = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:legacy_helper",
+        "tests/test_rebate.py",
+        Some("src/billing/rebate.py"),
+        true,
+        4,
+        None,
+    );
+    assert_eq!(p2.proof_grade, "TITANIUM", "{}", p2.message);
+    GraphMemoryManager::pin_lesson_with_test(
+        root,
+        "FUNC:calc_rebate",
+        "Check settled_cents == 10000",
+        "DIV_ZERO_OR_BOUNDARY",
+        "Boundary >= -> >",
+        Some("tests/test_rebate.py"),
+    );
+
+    // 1. Healthy on errors, but surfaces SKILL_CONFLICT (with excerpt) and MISSING_REGISTERED_SKILL warnings
+    let rep_warn = run_doctor_with_roots(root, false, Some(&[empty_global.path().to_path_buf()]));
+    assert_eq!(rep_warn.error_count, 0, "{:?}", rep_warn.issues);
+    assert!(
+        rep_warn
+            .issues
+            .iter()
+            .any(|i| i.code == "SKILL_CONFLICT" && i.severity == "warning" && i.excerpt.is_some()),
+        "Expected SKILL_CONFLICT warning with excerpt: {:?}",
+        rep_warn.issues
+    );
+    assert!(
+        rep_warn.issues.iter().any(|i| {
+            i.code == "MISSING_REGISTERED_SKILL"
+                && i.severity == "warning"
+                && i.target == "uninstalled-stripe-pack"
+        }),
+        "Expected MISSING_REGISTERED_SKILL for global:<id>: {:?}",
+        rep_warn.issues
+    );
+
+    // 2. Sneaky body edit after verify triggers CODE_DRIFT_AFTER_VERIFY (error)
+    let drifted_src = orig_src.replace("0.15", "0.22");
+    fs::write(root.join("src/billing/rebate.py"), drifted_src).unwrap();
+    let rep_drift = run_doctor(root, false);
+    assert!(rep_drift.error_count >= 1);
+    assert!(
+        rep_drift
+            .issues
+            .iter()
+            .any(|i| i.code == "CODE_DRIFT_AFTER_VERIFY" && i.severity == "error"),
+        "Expected CODE_DRIFT_AFTER_VERIFY: {:?}",
+        rep_drift.issues
+    );
+
+    // 3. Rename `calc_rebate` -> `compute_partner_rebate` -> doctor --fix auto-migrates across all 4 ledgers
+    let renamed_src = orig_src.replace("def calc_rebate(", "def compute_partner_rebate(");
+    fs::write(root.join("src/billing/rebate.py"), &renamed_src).unwrap();
+    let rep_orphan = run_doctor(root, false);
+    assert!(
+        rep_orphan.issues.iter().any(|i| {
+            i.code == "ORPHAN_SYMBOL"
+                && i.suggested_fix
+                    .as_deref()
+                    .is_some_and(|s| s.contains("compute_partner_rebate"))
+        }),
+        "Expected ORPHAN_SYMBOL suggesting migrate to compute_partner_rebate: {:?}",
+        rep_orphan.issues
+    );
+
+    let rep_fixed = run_doctor(root, true);
+    assert_eq!(rep_fixed.error_count, 0, "{:?}", rep_fixed.issues);
+    assert!(rep_fixed.fixed_count >= 1);
+
+    let snaps_after = load_snapshots_for_source(root, "src/billing/rebate.py");
+    assert!(
+        snaps_after.iter().any(|s| {
+            s.symbol_id == "FUNC:compute_partner_rebate"
+                && s.superseded_from.as_deref() == Some("src/billing/rebate.py::FUNC:calc_rebate")
+        }),
+        "Expected snapshot lineage superseded_from: {:?}",
+        snaps_after
+    );
+    let sk_after = load_skill_graph_store(root);
+    assert!(
+        sk_after.bindings.iter().any(|b| {
+            b.target_symbol.as_deref() == Some("FUNC:compute_partner_rebate")
+        })
+    );
+    let tb_after = load_test_graph_store(root);
+    assert!(tb_after.bindings.iter().any(|b| {
+        b.symbol_id == "FUNC:compute_partner_rebate"
+            && b.lineage_note
+                .as_deref()
+                .is_some_and(|n| n.contains("Migrated from"))
+    }));
+    let migrated_lessons = GraphMemoryManager::get_pinned_lessons(root, None);
+    assert!(
+        migrated_lessons
+            .iter()
+            .any(|l| l.target_id.contains("compute_partner_rebate")),
+        "Expected migrated LessonEntry: {:?}",
+        migrated_lessons
+    );
+
+    // 4. Delete `legacy_helper` cleanly -> archive moves all 4 ledgers with zero context clutter
+    let without_legacy = r#"def compute_partner_rebate(settled_cents: int, tier: str) -> int:
+    if settled_cents < 0:
+        raise ValueError("negative")
+    if tier == "gold" and settled_cents >= 10000:
+        return int(settled_cents * 0.15)
+    return 0
+"#;
+    fs::write(root.join("src/billing/rebate.py"), without_legacy).unwrap();
+    let arch_res = archive_symbol_across_graphs(
+        root,
+        "src/billing/rebate.py::FUNC:legacy_helper",
+        Some("Deprecated helper removed"),
+    );
+    assert_eq!(arch_res["status"], "success");
+    assert_eq!(arch_res["archived_specs"], 1);
+    assert_eq!(arch_res["archived_test_bindings"], 1);
+
+    let spec_after_arch =
+        fs::read_to_string(root.join("docs/specs/src/billing/rebate.py.spec.md")).unwrap();
+    assert!(!spec_after_arch.contains("legacy_helper"));
+    let snaps_arch = load_snapshots_for_source(root, "src/billing/rebate.py");
+    assert!(
+        snaps_arch
+            .iter()
+            .any(|s| s.symbol_id == "FUNC:legacy_helper" && s.verification_state == "ARCHIVED")
+    );
+    let tb_arch = load_test_graph_store(root);
+    assert!(
+        tb_arch
+            .archived
+            .iter()
+            .any(|b| b.symbol_id == "FUNC:legacy_helper")
+    );
+    assert_eq!(run_doctor(root, false).error_count, 0);
+}
+
+#[test]
+fn test_sleep_evolve_skills_isolation_init_ci_and_mcp_doctor() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".agents/skills/order-rules")).unwrap();
+    fs::create_dir_all(root.join("skills/community-auth")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join(".agents/skills/order-rules/SKILL.md"),
+        "---\nname: order-rules\ndescription: Local micro-skill for order validation\ntags:\n  - micro-skill\n---\n# Order Rules\nAlways validate quantity > 0.\n",
+    )
+    .unwrap();
+    let community_md = "---\nname: community-auth\ndescription: Upstream immutable auth pack\n---\n# Community Auth\nRequire valid bearer signature.\n";
+    fs::write(root.join("skills/community-auth/SKILL.md"), community_md).unwrap();
+    let community_sha_before = sha256_hex(community_md.as_bytes());
+
+    fs::write(
+        root.join("src/orders.py"),
+        "def place_order(qty: int) -> int:\n    return qty\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/auth_gate.py"),
+        "def verify_token(tok: str) -> bool:\n    return bool(tok)\n",
+    )
+    .unwrap();
+
+    assert_eq!(
+        bind_skill_with_symbol(
+            root,
+            "order-rules",
+            "src/orders.py",
+            Some("FUNC:place_order"),
+            false,
+            None,
+        )["status"],
+        "success"
+    );
+    assert_eq!(
+        bind_skill_with_symbol(
+            root,
+            "community-auth",
+            "src/auth_gate.py",
+            Some("FUNC:verify_token"),
+            false,
+            None,
+        )["status"],
+        "success"
+    );
+
+    GraphMemoryManager::pin_lesson(
+        root,
+        "FUNC:place_order",
+        "Assert exact qty == 0 boundary error",
+        "DIV_ZERO_OR_BOUNDARY",
+        "Boundary <= vs <",
+    );
+    GraphMemoryManager::pin_lesson(
+        root,
+        "FUNC:verify_token",
+        "Test None/empty token explicitly",
+        "NULL_GUARD",
+        "Removed null guard",
+    );
+
+    // Run twice to guarantee idempotent append on Local Micro-Skill + zero mutation of Community Skill
+    let s1 = GraphMemoryManager::consolidate_axioms_with_options(root, 1, true, false, true);
+    assert_eq!(s1.status, "success");
+    let s2 = GraphMemoryManager::consolidate_axioms_with_options(root, 1, true, false, true);
+    assert_eq!(s2.status, "success");
+
+    let order_md = fs::read_to_string(root.join(".agents/skills/order-rules/SKILL.md")).unwrap();
+    assert!(order_md.contains("## Learned Pitfalls"));
+    assert_eq!(
+        order_md.matches("Assert exact qty == 0 boundary error").count(),
+        1,
+        "Expected idempotent Learned Pitfalls entry: {}",
+        order_md
+    );
+
+    let community_after =
+        fs::read_to_string(root.join("skills/community-auth/SKILL.md")).unwrap();
+    assert_eq!(
+        sha256_hex(community_after.as_bytes()),
+        community_sha_before,
+        "Upstream/community skill must NEVER be modified!"
+    );
+    assert!(
+        root.join(".agents/skills/auth-gate-pitfalls/SKILL.md")
+            .is_file(),
+        "Expected companion pitfalls micro-skill for community-bound module"
+    );
+
+    // Verify `proven init --ci` workflow generation
+    let ci_res = install_ci_workflow(root);
+    assert_eq!(ci_res["status"], "success");
+    let wf_content =
+        fs::read_to_string(root.join(".github/workflows/proven-gate.yml")).unwrap();
+    assert!(wf_content.contains("proven spec validate"));
+    assert!(wf_content.contains("proven check-code"));
+    assert!(wf_content.contains("proven doctor"));
+
+    // Verify MCP tools `proven_doctor` and `proven_manage_test_graph`
+    let (doc_mcp, doc_err) =
+        dispatch_mcp_tool(root, "proven_doctor", &serde_json::json!({ "action": "audit" }));
+    assert!(!doc_err);
+    assert_eq!(doc_mcp["status"], "healthy");
+
+    let (test_mcp, test_err) = dispatch_mcp_tool(
+        root,
+        "proven_manage_test_graph",
+        &serde_json::json!({ "action": "list" }),
+    );
+    assert!(!test_err);
+    assert_eq!(test_mcp["status"], "success");
+}
+
+
 
 
 

@@ -1,6 +1,6 @@
 [package]
 name = "proven"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Stop coding agents from writing passing tests around broken code — spec-first AST context, call-graph analysis, and mutation testing CLI"
 authors = ["LTCD"]

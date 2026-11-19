@@ -175,6 +175,9 @@ fn is_candidate_repo_doc(rel_path: &str) -> bool {
     }
     let norm = rel_path.replace('\\', "/");
     let lower = norm.to_ascii_lowercase();
+    if lower.ends_with(".spec.md") || lower.contains("/.snapshots/") {
+        return false;
+    }
     let fname = lower.rsplit('/').next().unwrap_or(&lower);
     let is_doc_ext = fname.ends_with(".md")
         || fname.ends_with(".txt")
@@ -245,6 +248,23 @@ pub fn discover_target_specs(
                 );
             }
         }
+    }
+
+    // 1.5 Structured Spec (SPEC_NODE in docs/specs/<rel_path>.spec.md)
+    if !resolved_rel.is_empty()
+        && !short_sym.is_empty()
+        && let Some((parsed_spec, contract)) =
+            crate::spec_manager::find_function_spec(repo_path, resolved_rel, short_sym)
+        && !contract.is_legacy_unverified
+    {
+        let formatted = crate::spec_manager::format_contract_for_oracle(&contract);
+        push_unique_spec(
+            &mut specs,
+            &mut seen,
+            "structured_spec",
+            parsed_spec.spec_file,
+            &formatted,
+        );
     }
 
     // 2. Function docstring (Python triple-quoted or brace-language doc comment)

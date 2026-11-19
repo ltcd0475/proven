@@ -1,8 +1,17 @@
 pub mod arena;
 pub mod ast_graph;
 pub mod benchmark;
+pub mod blueprint;
+pub mod code_guard;
+pub mod config;
+pub mod doctor;
 pub mod graph_rag;
+pub mod hooks;
+pub mod mcp;
 pub mod memory_cls;
 pub mod models;
 pub mod mutation_gate;
 pub mod oracle;
+pub mod skill_graph;
+pub mod spec_manager;
+pub mod test_graph;

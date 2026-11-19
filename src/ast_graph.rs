@@ -2024,6 +2024,9 @@ fn error_target_context(
         integration_slice: None,
         concurrency_risk: None,
         config_audit: None,
+        structured_spec: None,
+        relevant_skills: Vec::new(),
+        registered_test_files: Vec::new(),
     }
 }
 
@@ -2416,7 +2419,15 @@ pub fn extract_scoped_context_with_options(
     let repo_memory = GraphMemoryManager::get_scoped_memory_prompt(repo_path, &effective_tid);
     let pinned_lessons = GraphMemoryManager::get_pinned_lessons(repo_path, Some(&effective_tid));
 
-    let suggested_test = suggest_test_file(&resolved_rel);
+    let registered_test_files = crate::test_graph::get_registered_test_files(
+        repo_path,
+        &resolved_rel,
+        matched_fn.map(|m| m.name.as_str()),
+    );
+    let suggested_test = registered_test_files
+        .first()
+        .cloned()
+        .unwrap_or_else(|| suggest_test_file(&resolved_rel));
     let abs_test = repo_path.join(&suggested_test);
     let existing_test = read_bounded_source_file(&abs_test);
 
@@ -2475,6 +2486,52 @@ pub fn extract_scoped_context_with_options(
         )
     };
 
+    let structured_spec = if !resolved_rel.is_empty() && !short_sym.is_empty() {
+        crate::spec_manager::find_function_spec(repo_path, &resolved_rel, short_sym)
+            .map(|(_, c)| c)
+            .filter(|c| !c.is_legacy_unverified)
+    } else {
+        None
+    };
+    let relevant_skills = if !resolved_rel.is_empty() {
+        let insp = crate::skill_graph::inspect_skills_for_target(
+            repo_path,
+            &resolved_rel,
+            if matched_fn.is_some() {
+                Some(short_sym)
+            } else {
+                None
+            },
+        );
+        let mut combined = Vec::new();
+        let mut seen_sk = HashSet::new();
+        for fb in &insp.file_bound_skills {
+            if seen_sk.insert(fb.skill_id.clone()) {
+                combined.push(fb.clone());
+            }
+        }
+        for f_map in &insp.functions {
+            for b in &f_map.bound_skills {
+                if seen_sk.insert(b.skill_id.clone()) {
+                    combined.push(b.clone());
+                }
+            }
+            for s in &f_map.suggested_skills {
+                if seen_sk.insert(s.skill_id.clone()) {
+                    combined.push(s.clone());
+                }
+            }
+        }
+        for fs in &insp.file_suggested_skills {
+            if seen_sk.insert(fs.skill_id.clone()) {
+                combined.push(fs.clone());
+            }
+        }
+        combined
+    } else {
+        Vec::new()
+    };
+
     TargetContext {
         status: "success".to_string(),
         track: "rust_native".to_string(),
@@ -2503,6 +2560,9 @@ pub fn extract_scoped_context_with_options(
         integration_slice,
         concurrency_risk,
         config_audit,
+        structured_spec,
+        relevant_skills,
+        registered_test_files,
     }
 }
 
@@ -2678,7 +2738,15 @@ pub fn scan_repository_changes_with_options(
                 continue;
             }
             if seen_targets.insert(fn_span.function_id.clone()) {
-                let suggested = suggest_test_file(rel_file);
+                let reg_tests = crate::test_graph::get_registered_test_files(
+                    repo_path,
+                    rel_file,
+                    Some(short_fn),
+                );
+                let suggested = reg_tests
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| suggest_test_file(rel_file));
                 changed_nodes.push(json!({
                     "id": fn_span.function_id,
                     "label": fn_span.name,

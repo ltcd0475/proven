@@ -3,7 +3,7 @@
 Stop coding agents from writing passing tests around broken code — spec-first AST context, call-graph analysis, and mutation testing CLI.
 
 <p>
-  <img src="https://img.shields.io/badge/version-1.0.0-blue.svg" alt="Version 1.0.0"/>
+  <img src="https://img.shields.io/badge/version-1.1.0-blue.svg" alt="Version 1.1.0"/>
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green.svg" alt="MIT OR Apache-2.0 License"/>
   <img src="https://img.shields.io/badge/languages-Python%20%7C%20Rust%20%7C%20Go%20%7C%20JS%20%7C%20TS%20%7C%20C%20%7C%20C%2B%2B%20%7C%20Java%20%7C%20C%23-0a7ea4.svg" alt="Supported Languages"/>
 </p>
@@ -167,6 +167,15 @@ Every subcommand can be called directly (`proven <subcommand>`) or under `agent`
 
 | Subcommand | Description |
 | :--- | :--- |
+| `proven init` | Initialize `proven.toml`, `.proven/.gitignore`, unified graph, lifecycle hooks, and optional `--ci` workflow (`.github/workflows/proven-gate.yml`) |
+| `proven spec` | Manage 8-field function contracts & snapshots in `docs/specs/` (`show`, `search`, `history`, `diff`, `upsert [--allow-breaking]`, `bootstrap`, `validate`) |
+| `proven skill` | Inspect function-level skills & descriptions, show full `SKILL.md`, catalog/add global skills, and bind/create in `docs/specs/skill_graph.json` (`inspect`, `show`, `catalog`, `add`, `remove`, `bind`, `unbind`, `create`, `list`, `sync`) |
+| `proven test` | Inspect and manage verified Test-in-Graph bindings in `docs/specs/test_graph.json` (`list`, `show`, `bind`, `unbind`) |
+| `proven doctor` | Audit code drift, orphan symbols, dropped tests, skill conflicts, and missing global skills; `migrate` / `archive` symbols across graphs (`--fix`, `--json`) |
+| `proven blueprint` | Generate pre-code implementation blueprint, function-level skill map, sibling archetype, and `Spec Lock` |
+| `proven check-code` | Run static guard on Spec signatures, locked constants, missing guards, layers, callers, `.env`, and AI shortcuts |
+| `proven hook` | Install or run automatic `pre-tool`, `post-tool`, `stop`, and `pre-commit` gates (`claude`, `cursor`, `git`, `all`) |
+| `proven mcp` | Start built-in JSON-RPC MCP server over stdio (`proven mcp serve`) |
 | `proven scan` | Scan git diff and working tree for untested functions and `.env.example` config drift (`--fan-out`, `--json`) |
 | `proven refresh` | Re-index repository AST and refresh verification status |
 | `proven context` | Extract external specs (`--blind`, `--spec`), sibling guard omissions, function AST, 3-hop PageRank context, slice/concurrency/env-audit hints, and `<80`-token rules |
@@ -175,7 +184,7 @@ Every subcommand can be called directly (`proven <subcommand>`) or under `agent`
 | `proven explain-attention` | Inspect multi-hop Personalized PageRank call-graph scores (`--hops`, `--top-k`, `--visualize`) |
 | `proven impact` | Estimate change blast radius (`HIGH` / `MEDIUM` / `LOW`), callers, and co-modified files |
 | `proven triage` | Rank candidate files and reviewers from AST symbols and `git log` history |
-| `proven sleep` | Consolidate `.proven/memory.json` entries into `.proven/axioms.md` and `.proven/meta_axioms.json` |
+| `proven sleep` | Consolidate `.proven/memory.json` entries into `.proven/axioms.md`, `.proven/meta_axioms.json`, and optional `--evolve-skills` Local Micro-Skills |
 | `proven memory` | Manage stored failure lessons (`list`, `pin`, `consolidate`, `meta-promote`, `meta-list`) |
 | `proven benchmark` | Run built-in local self-benchmark (`run`, `init`, `grade`, `report`) |
 
@@ -197,6 +206,15 @@ Every subcommand can be called directly (`proven <subcommand>`) or under `agent`
 │   ├── lib.rs                 # Library exports
 │   ├── main.rs                # CLI entry point
 │   ├── models.rs              # JSON schemas
+│   ├── config.rs              # proven.toml config, SHA-256, globs & ephemeral SessionState
+│   ├── spec_manager.rs        # 8-field docs/specs/ contract parser, snapshots & SPEC graph nodes
+│   ├── skill_graph.rs         # Function-primary Skill-in-Graph, global catalog/add, full show & docs/specs/skill_graph.json
+│   ├── test_graph.rs          # Verified Test-in-Graph registry (docs/specs/test_graph.json) & Lesson/Axiom causal graph edges
+│   ├── doctor.rs              # Drift/conflict auditor and 4-ledger symbol migrate/archive manager (`proven doctor`)
+│   ├── blueprint.rs           # Pre-code blueprint generator, sibling archetypes & Spec Lock
+│   ├── code_guard.rs          # Static code guard (signature, Spec Lock, guards, layers, callers, .env)
+│   ├── hooks.rs               # Claude Code, Cursor & Git lifecycle hook installer & runner
+│   ├── mcp.rs                 # Built-in stdio JSON-RPC MCP server
 │   ├── oracle.rs              # External spec discovery, sibling guard checks, slice/concurrency hints & env audit
 │   ├── ast_graph.rs           # 9-language AST, import, and call-graph indexer
 │   ├── graph_rag.rs           # Personalized PageRank call-graph scoring & git ownership triage

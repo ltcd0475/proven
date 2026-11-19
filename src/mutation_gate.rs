@@ -871,12 +871,13 @@ impl MicroMutationGate {
             details.iter().find(|d| d.status == "survived")
         {
             let reflexion = CausalReflexionEngine::diagnose(target_id, first_survived);
-            let _ = GraphMemoryManager::pin_lesson(
+            let _ = GraphMemoryManager::pin_lesson_with_test(
                 repo_path,
                 target_id,
                 &reflexion.actionable_directive,
                 &reflexion.failure_mode,
                 &first_survived.mutation,
+                Some(test_target),
             );
             causal_reflexion = Some(reflexion);
             (
@@ -1198,6 +1199,73 @@ impl MicroMutationGate {
         } else {
             "pass".to_string()
         };
+
+        if proof_status == "pass" {
+            let norm_src = crate::config::normalize_rel_path(&resolved_source);
+            let fn_src_slice = matched
+                .map(|f| f.source.as_str())
+                .unwrap_or(src_content.as_str());
+            let mut state = crate::config::SessionState::load(repo_path);
+            state
+                .verified_targets
+                .insert(format!("{}::{}", norm_src, short_sym), proof_grade.clone());
+            if let Some(m) = matched {
+                state
+                    .verified_targets
+                    .insert(format!("{}::{}", norm_src, m.name), proof_grade.clone());
+            }
+            if is_file_target {
+                state
+                    .verified_targets
+                    .insert(norm_src.clone(), proof_grade.clone());
+            }
+            state.breaking_approved_targets.retain(|entry| {
+                !crate::test_graph::is_target_breaking_approved(
+                    std::slice::from_ref(entry),
+                    &norm_src,
+                    short_sym,
+                    target_id,
+                )
+            });
+            let _ = state.save(repo_path);
+
+            let (mutants_killed, mutants_total, mutation_score) = mutation_res
+                .as_ref()
+                .map(|m| (m.mutants_killed, m.mutants_total, m.mutation_score))
+                .unwrap_or((0, 0, 0.0));
+            let canonical_sym = matched.map(|m| m.name.as_str()).unwrap_or(short_sym);
+            let _ = crate::test_graph::record_verified_test_binding(
+                repo_path,
+                target_id,
+                &norm_src,
+                canonical_sym,
+                &safe_test_rel,
+                fn_src_slice,
+                &test_content,
+                &proof_grade,
+                mutants_killed,
+                mutants_total,
+                mutation_score,
+            );
+
+            if mutation_check && (proof_grade == "TITANIUM" || proof_grade == "SILVER") {
+                crate::spec_manager::seal_verified_snapshot(
+                    repo_path,
+                    &norm_src,
+                    short_sym,
+                    fn_src_slice,
+                    &proof_grade,
+                );
+            }
+            if proof_grade == "TITANIUM" {
+                GraphMemoryManager::resolve_lessons_for_verified_pair(
+                    repo_path,
+                    target_id,
+                    short_sym,
+                    &safe_test_rel,
+                );
+            }
+        }
 
         VerifyProofResult {
             status: if proof_status == "pass" {

@@ -5,6 +5,7 @@ Installs the skill folder into Claude Code, Cursor/Codex/Windsurf, OpenClaw, or 
 """
 
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -89,7 +90,21 @@ def main():
         action="store_true",
         help="Create a symbolic link instead of copying files (useful for development)",
     )
+    parser.add_argument("--schema", action="store_true")
     args = parser.parse_args()
+
+    if args.schema:
+        print(
+            json.dumps(
+                {
+                    "tool": "install_skill",
+                    "engine": "proven",
+                    "args": ["--target", "--symlink"],
+                },
+                indent=2,
+            )
+        )
+        return
 
     skill_source = get_skill_source_dir()
     print(f"Installing Proven skill from: {skill_source}")

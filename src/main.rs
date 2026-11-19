@@ -5,9 +5,26 @@ use proven::ast_graph::{
     scan_repository_changes_with_options,
 };
 use proven::benchmark::BenchmarkEngine;
+use proven::blueprint::generate_blueprint;
+use proven::code_guard::check_code_files;
+use proven::config::{ProvenConfig, SessionState, ensure_proven_gitignore};
+use proven::doctor::{archive_symbol_across_graphs, migrate_symbol_across_graphs, run_doctor};
 use proven::graph_rag::CodeGraphRAG;
+use proven::hooks::{install_ci_workflow, install_hooks, run_hook_event};
+use proven::mcp::serve_mcp_stdio;
 use proven::memory_cls::GraphMemoryManager;
 use proven::mutation_gate::MicroMutationGate;
+use proven::skill_graph::{
+    add_skill_to_graph, bind_skill_with_symbol, catalog_global_skills,
+    create_micro_skill_with_symbol, inspect_skills_for_target, list_all_skills_json,
+    remove_skill_from_graph, show_skill_full, sync_skill_graph, unbind_skill_with_symbol,
+};
+use proven::spec_manager::{
+    UpsertSpecRequest, bootstrap_spec, search_specs, show_spec, spec_diff, spec_history,
+    upsert_spec, validate_specs_in_repo,
+};
+use proven::test_graph::{list_test_graph_json, show_test_bindings_json, unbind_test_json};
+use std::io::{IsTerminal, Read};
 use std::path::Path;
 
 fn print_json<T: serde::Serialize>(val: &T) {
@@ -21,7 +38,7 @@ fn print_json<T: serde::Serialize>(val: &T) {
 #[command(
     name = "proven",
     version,
-    about = "AST context extraction, call-graph analysis, and mutation testing CLI for coding agents"
+    about = "Spec-first AST context, skill routing, static code guard, and mutation testing CLI for coding agents"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -159,6 +176,8 @@ enum Commands {
         #[arg(long)]
         meta: bool,
         #[arg(long)]
+        evolve_skills: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Manage CLS Hierarchical Memory Graph
@@ -172,6 +191,411 @@ enum Commands {
     Benchmark {
         #[command(subcommand)]
         sub: BenchmarkSubcommands,
+    },
+    /// Initialize proven.toml, .proven/.gitignore, unified graph, lifecycle hooks, and optional CI workflow
+    Init {
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long, default_value = "all")]
+        hooks: String,
+        #[arg(long)]
+        ci: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage 8-field function contracts, snapshots, and documentation search in the graph
+    #[command(visible_alias = "doc")]
+    Spec {
+        #[command(subcommand)]
+        sub: SpecSubcommands,
+    },
+    /// Manage function-primary Skill-in-Graph discovery, inspection, full skill loading, global catalog, and bindings
+    Skill {
+        #[command(subcommand)]
+        sub: SkillSubcommands,
+    },
+    /// Generate pre-code implementation blueprint, function-level skill map, sibling archetype, and Spec Lock
+    Blueprint {
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        symbol: Option<String>,
+        #[arg(long, default_value = "edit")]
+        intent: String,
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run static code guard checking Spec Signature, Spec Lock literals, guards, layers, callers, .env, and AI shortcuts
+    CheckCode {
+        #[arg(long, value_delimiter = ',', num_args = 1..)]
+        files: Vec<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install and execute lifecycle hooks for Claude Code, Cursor, and Git
+    Hook {
+        #[command(subcommand)]
+        sub: HookSubcommands,
+    },
+    /// Run built-in JSON-RPC MCP server over stdio
+    Mcp {
+        #[command(subcommand)]
+        sub: McpSubcommands,
+    },
+    /// Inspect and manage verified Test-in-Graph registry (`docs/specs/test_graph.json`)
+    Test {
+        #[command(subcommand)]
+        sub: TestSubcommands,
+    },
+    /// Audit graph drift/conflicts and migrate or archive orphan symbols across Spec, Skill, Test, and Memory graphs
+    Doctor {
+        #[arg(long)]
+        fix: bool,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        sub: Option<DoctorSubcommands>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpecSubcommands {
+    Show {
+        query: String,
+        #[arg(long)]
+        rev: Option<usize>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Search {
+        query: String,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    History {
+        query: String,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Diff {
+        symbol: String,
+        #[arg(long)]
+        from: usize,
+        #[arg(long)]
+        to: usize,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Upsert {
+        #[command(flatten)]
+        args: Box<SpecUpsertArgs>,
+    },
+    Bootstrap {
+        #[arg(long)]
+        file: String,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Validate {
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct SpecUpsertArgs {
+    #[arg(long)]
+    file: String,
+    #[arg(long)]
+    symbol: String,
+    #[arg(long)]
+    signature: String,
+    #[arg(long)]
+    intent: String,
+    #[arg(long)]
+    returns: String,
+    #[arg(long)]
+    inputs: Vec<String>,
+    #[arg(long)]
+    raises: Option<String>,
+    #[arg(long)]
+    guards: Vec<String>,
+    #[arg(long)]
+    constants: Vec<String>,
+    #[arg(long, default_value = "pure")]
+    side_effects: String,
+    #[arg(long)]
+    cases: Vec<String>,
+    #[arg(long)]
+    domain: Option<String>,
+    #[arg(long)]
+    types: Option<String>,
+    #[arg(long)]
+    module_invariants: Option<String>,
+    #[arg(long)]
+    env_keys: Vec<String>,
+    #[arg(long)]
+    reason: Option<String>,
+    #[arg(long)]
+    allow_breaking: bool,
+    #[arg(long, alias = "repo", default_value = ".")]
+    path: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum SkillSubcommands {
+    Sync {
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(visible_alias = "route")]
+    Inspect {
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        symbol: Option<String>,
+        #[arg(long, default_value = "edit")]
+        intent: String,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        skill: String,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Catalog {
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Add {
+        #[command(flatten)]
+        args: Box<SkillAddArgs>,
+    },
+    Remove {
+        skill: String,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Bind {
+        #[arg(long)]
+        skill: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        symbol: Option<String>,
+        #[arg(long)]
+        persist: bool,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Unbind {
+        #[arg(long)]
+        skill: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        symbol: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        symbol: Option<String>,
+        #[arg(long)]
+        rules: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    List {
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+struct SkillAddArgs {
+    skill: String,
+    #[arg(long)]
+    vendor: bool,
+    #[arg(long)]
+    file: Option<String>,
+    #[arg(long)]
+    symbol: Option<String>,
+    #[arg(long)]
+    reason: Option<String>,
+    #[arg(long)]
+    allow_breaking: bool,
+    #[arg(long, alias = "repo", default_value = ".")]
+    path: String,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum HookSubcommands {
+    Install {
+        #[arg(long, default_value = "all")]
+        target: String,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Run {
+        #[arg(long)]
+        event: String,
+        #[arg(long)]
+        payload: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+    },
+    ResetSession {
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpSubcommands {
+    Serve {
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TestSubcommands {
+    List {
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        query: String,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Bind {
+        #[arg(long, alias = "targets")]
+        target: String,
+        #[arg(long)]
+        test: String,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        no_mutation_check: bool,
+        #[arg(long, default_value_t = 6)]
+        max_mutants: usize,
+        #[arg(long)]
+        pytest_args: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Unbind {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        test: String,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DoctorSubcommands {
+    Audit {
+        #[arg(long)]
+        fix: bool,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Migrate {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Archive {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -399,10 +823,16 @@ fn execute_command(cmd: Commands) {
             threshold,
             force,
             meta,
+            evolve_skills,
             json: _,
         } => {
-            let res =
-                GraphMemoryManager::consolidate_axioms(Path::new(&path), threshold, force, meta);
+            let res = GraphMemoryManager::consolidate_axioms_with_options(
+                Path::new(&path),
+                threshold,
+                force,
+                meta,
+                evolve_skills,
+            );
             print_json(&res);
         }
         Commands::Memory {
@@ -539,6 +969,373 @@ fn execute_command(cmd: Commands) {
                 }
             }
         },
+        Commands::Init {
+            path,
+            hooks,
+            ci,
+            json: _,
+        } => {
+            let repo = Path::new(&path);
+            ensure_proven_gitignore(repo);
+            let toml_existed = repo.join("proven.toml").exists();
+            let cfg = ProvenConfig::load(repo);
+            if !toml_existed {
+                let _ = cfg.save(repo);
+            }
+            let sync = sync_skill_graph(repo);
+            let hook_res = if hooks.eq_ignore_ascii_case("none") {
+                serde_json::json!({ "status": "skipped" })
+            } else {
+                install_hooks(repo, &hooks)
+            };
+            let ci_res = if ci {
+                install_ci_workflow(repo)
+            } else {
+                serde_json::json!({ "status": "skipped" })
+            };
+            print_json(&serde_json::json!({
+                "status": "success",
+                "config_file": "proven.toml",
+                "config_created": !toml_existed,
+                "graph_sync": sync,
+                "hooks": hook_res,
+                "ci_workflow": ci_res,
+            }));
+        }
+        Commands::Spec { sub } => match sub {
+            SpecSubcommands::Show {
+                query,
+                rev,
+                path,
+                json: _,
+            } => print_json(&show_spec(Path::new(&path), &query, rev)),
+            SpecSubcommands::Search {
+                query,
+                path,
+                json: _,
+            } => print_json(&search_specs(Path::new(&path), &query)),
+            SpecSubcommands::History {
+                query,
+                path,
+                json: _,
+            } => print_json(&spec_history(Path::new(&path), &query)),
+            SpecSubcommands::Diff {
+                symbol,
+                from,
+                to,
+                path,
+                json: _,
+            } => print_json(&spec_diff(Path::new(&path), &symbol, from, to)),
+            SpecSubcommands::Upsert { args } => {
+                let req = UpsertSpecRequest {
+                    source_file: args.file,
+                    symbol: args.symbol,
+                    domain: args.domain,
+                    types_and_imports: args.types,
+                    module_invariants: args.module_invariants,
+                    env_keys: args.env_keys,
+                    signature: args.signature,
+                    intent: args.intent,
+                    inputs: args.inputs,
+                    returns: args.returns,
+                    raises: args.raises,
+                    guards: args.guards,
+                    constants: args.constants,
+                    side_effects_and_invariants: args.side_effects,
+                    canonical_cases: args.cases,
+                    reason: args.reason,
+                    allow_breaking: args.allow_breaking,
+                };
+                print_json(&upsert_spec(Path::new(&args.path), &req));
+            }
+            SpecSubcommands::Bootstrap {
+                file,
+                path,
+                json: _,
+            } => print_json(&bootstrap_spec(Path::new(&path), &file)),
+            SpecSubcommands::Validate {
+                file,
+                path,
+                json: _,
+            } => print_json(&validate_specs_in_repo(Path::new(&path), file.as_deref())),
+        },
+        Commands::Skill { sub } => match sub {
+            SkillSubcommands::Sync { path, json: _ } => {
+                print_json(&sync_skill_graph(Path::new(&path)))
+            }
+            SkillSubcommands::Inspect {
+                file,
+                symbol,
+                intent: _,
+                path,
+                json: _,
+            } => {
+                let repo = Path::new(&path);
+                let res = inspect_skills_for_target(repo, &file, symbol.as_deref());
+                if !res.target_file.is_empty() {
+                    let mut st = SessionState::load(repo);
+                    SessionState::push_unique(&mut st.blueprinted_files, &res.target_file);
+                    let _ = st.save(repo);
+                }
+                print_json(&res);
+            }
+            SkillSubcommands::Show {
+                skill,
+                path,
+                json: _,
+            } => print_json(&show_skill_full(Path::new(&path), &skill)),
+            SkillSubcommands::Catalog {
+                query,
+                path,
+                json: _,
+            } => print_json(&catalog_global_skills(Path::new(&path), query.as_deref())),
+            SkillSubcommands::Add { args } => print_json(&add_skill_to_graph(
+                Path::new(&args.path),
+                &args.skill,
+                args.vendor,
+                args.file.as_deref(),
+                args.symbol.as_deref(),
+                args.reason.as_deref(),
+            )),
+            SkillSubcommands::Remove {
+                skill,
+                path,
+                json: _,
+            } => print_json(&remove_skill_from_graph(Path::new(&path), &skill)),
+            SkillSubcommands::Bind {
+                skill,
+                target,
+                symbol,
+                persist,
+                reason,
+                path,
+                json: _,
+            } => print_json(&bind_skill_with_symbol(
+                Path::new(&path),
+                &skill,
+                &target,
+                symbol.as_deref(),
+                persist,
+                reason.as_deref(),
+            )),
+            SkillSubcommands::Unbind {
+                skill,
+                target,
+                symbol,
+                path,
+                json: _,
+            } => print_json(&unbind_skill_with_symbol(
+                Path::new(&path),
+                &skill,
+                &target,
+                symbol.as_deref(),
+            )),
+            SkillSubcommands::Create {
+                name,
+                target,
+                symbol,
+                rules,
+                description,
+                path,
+                json: _,
+            } => print_json(&create_micro_skill_with_symbol(
+                Path::new(&path),
+                &name,
+                &description,
+                &target,
+                symbol.as_deref(),
+                &rules,
+            )),
+            SkillSubcommands::List { path, json: _ } => {
+                print_json(&list_all_skills_json(Path::new(&path)))
+            }
+        },
+        Commands::Blueprint {
+            file,
+            symbol,
+            intent,
+            spec,
+            path,
+            json: _,
+        } => {
+            let bp = generate_blueprint(
+                Path::new(&path),
+                &file,
+                symbol.as_deref(),
+                &intent,
+                spec.as_deref(),
+            );
+            print_json(&bp);
+        }
+        Commands::CheckCode {
+            files,
+            path,
+            json: _,
+        } => {
+            let report = check_code_files(Path::new(&path), &files);
+            print_json(&report);
+        }
+        Commands::Hook { sub } => match sub {
+            HookSubcommands::Install {
+                target,
+                path,
+                json: _,
+            } => print_json(&install_hooks(Path::new(&path), &target)),
+            HookSubcommands::Run {
+                event,
+                payload,
+                path,
+            } => {
+                let raw_stdin = if let Some(p) = payload {
+                    p
+                } else {
+                    let mut buf = String::new();
+                    let stdin = std::io::stdin();
+                    if !stdin.is_terminal() {
+                        let _ = stdin.lock().read_to_string(&mut buf);
+                    }
+                    buf
+                };
+                let outcome = run_hook_event(Path::new(&path), &event, &raw_stdin);
+                if let Some(ref j) = outcome.stdout_json {
+                    print_json(j);
+                }
+                if let Some(ref err) = outcome.stderr_msg {
+                    eprintln!("{}", err);
+                }
+                if outcome.exit_code != 0 {
+                    std::process::exit(outcome.exit_code);
+                }
+            }
+            HookSubcommands::ResetSession { path, json: _ } => {
+                let res = SessionState::reset(Path::new(&path));
+                match res {
+                    Ok(()) => print_json(&serde_json::json!({
+                        "status": "success",
+                        "message": "Session state cleared.",
+                    })),
+                    Err(e) => print_json(&serde_json::json!({
+                        "status": "error",
+                        "message": e,
+                    })),
+                }
+            }
+        },
+        Commands::Mcp { sub } => match sub {
+            McpSubcommands::Serve { path } => serve_mcp_stdio(Path::new(&path)),
+        },
+        Commands::Test { sub } => match sub {
+            TestSubcommands::List { path, json: _ } => {
+                print_json(&list_test_graph_json(Path::new(&path)))
+            }
+            TestSubcommands::Show {
+                query,
+                path,
+                json: _,
+            } => print_json(&show_test_bindings_json(Path::new(&path), &query)),
+            TestSubcommands::Bind {
+                target,
+                test,
+                file,
+                no_mutation_check,
+                max_mutants,
+                pytest_args,
+                path,
+                json: _,
+            } => {
+                let res = MicroMutationGate::verify_proof(
+                    Path::new(&path),
+                    &target,
+                    &test,
+                    file.as_deref(),
+                    !no_mutation_check,
+                    max_mutants,
+                    pytest_args.as_deref(),
+                );
+                print_json(&res);
+                if res.proof_status != "pass" {
+                    std::process::exit(1);
+                }
+            }
+            TestSubcommands::Unbind {
+                target,
+                test,
+                file,
+                path,
+                json: _,
+            } => print_json(&unbind_test_json(
+                Path::new(&path),
+                &target,
+                &test,
+                file.as_deref(),
+            )),
+        },
+        Commands::Doctor {
+            fix: parent_fix,
+            path: parent_path,
+            json: _,
+            sub,
+        } => {
+            let pick_path = |sub_path: String| -> String {
+                if sub_path == "." && parent_path != "." {
+                    parent_path.clone()
+                } else {
+                    sub_path
+                }
+            };
+            match sub {
+                None => {
+                    let report = run_doctor(Path::new(&parent_path), parent_fix);
+                    print_json(&report);
+                    if report.error_count > 0 {
+                        std::process::exit(1);
+                    }
+                }
+                Some(DoctorSubcommands::Audit { fix, path, json: _ }) => {
+                    let eff_p = pick_path(path);
+                    let report = run_doctor(Path::new(&eff_p), fix || parent_fix);
+                    print_json(&report);
+                    if report.error_count > 0 {
+                        std::process::exit(1);
+                    }
+                }
+                Some(DoctorSubcommands::Migrate {
+                    from,
+                    to,
+                    reason,
+                    path,
+                    json: _,
+                }) => {
+                    let eff_p = pick_path(path);
+                    let res = migrate_symbol_across_graphs(
+                        Path::new(&eff_p),
+                        &from,
+                        &to,
+                        reason.as_deref(),
+                    );
+                    let err = res["status"].as_str() == Some("error");
+                    print_json(&res);
+                    if err {
+                        std::process::exit(1);
+                    }
+                }
+                Some(DoctorSubcommands::Archive {
+                    target,
+                    reason,
+                    path,
+                    json: _,
+                }) => {
+                    let eff_p = pick_path(path);
+                    let res =
+                        archive_symbol_across_graphs(Path::new(&eff_p), &target, reason.as_deref());
+                    let err = res["status"].as_str() == Some("error");
+                    print_json(&res);
+                    if err {
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
     }
 }
 

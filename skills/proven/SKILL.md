@@ -1,8 +1,8 @@
 ---
 name: proven
 description: |
-  AST context extraction, call-graph analysis, and mutation testing CLI for coding agents. Use when asked to write tests for changed code, PRs, or specific functions, find untested changes, or verify test suites against AST mutations.
-version: 1.0.0
+  Spec-first AST context extraction, function-level Skill-in-Graph progressive disclosure, 8-field spec snapshots, static code guard, and AST mutation testing CLI for coding agents. Use when authoring new code or features, writing or reviewing tests, auditing PRs, or verifying implementations against specifications and mutations.
+version: 1.1.0
 author: LTCD
 license: MIT OR Apache-2.0
 tags:
@@ -10,23 +10,21 @@ tags:
   - mutation-testing
   - ast
   - call-graph
-  - code-coverage
+  - specifications
+  - agent-kit
 ---
 
-# Proven — Coding Agent Skill
+# Proven — Agent Control Kit
 
-**Proven (`proven`)** pairs a coding agent with external specification discovery, scoped AST/call-graph context extraction, sibling guard omission checks, and on-the-fly AST mutation testing:
+**Proven (`proven`)** orchestrates specification-driven implementation, function-primary skill routing, static guardrails, and AST mutation verification across **9 languages**:
 
-- **You (the Agent)** derive behavioral expectations from external specs before inspecting implementation code, then expand tests for integration slices, concurrency barriers, and surviving AST mutants.
-- **Proven (`proven`)** handles four deterministic tasks:
-  1. **Change & Config Audit (`proven scan` / `scan_impact.py`)**: Finds untested changed functions, emits `blind_context_cmd` fan-out tasks, and compares environment variable reads in changed code against `.env.example` / `.env.sample` / `.env.template` (`config_audit`, without reading secret `.env` files).
-  2. **Blind Spec & Scoped Context (`proven context [--blind] [--spec]` / `get_target_context.py`)**:
-     - `--blind` mode hides `source_code` and returns only `signature`, `docstring`, `callers`, `discovered_specs` (docstrings across all 9 languages, `README*`/`SPEC*`/`docs/**`/`openapi.*`, `git log`, caller usage, `--spec`), `inferred_invariants` (signature domain probes), and `missing_sibling_guards` (guards enforced by sibling functions in the module).
-     - Full mode adds `source_code`, 1-hop `callees`, 3-hop Personalized PageRank call-graph neighbors (`< 120 tokens`), `unverified_literals` (hardcoded numeric constants not backed by external specs or named module constants), `integration_slice` (`sql_query`, `json_serde`, internal callees, entry callers), and `concurrency_risk` (`async_fn`, `mutex_or_atomic`, `concurrent_workers`, `shared_state_mutation`).
-  3. **AST Mutation & Transitive Slice Gate (`proven verify-proof --mutation-check` / `verify_runtime_proof.py`)**: Verifies direct or 1–3 hop transitive slice tests against boundary, logical, membership, state/boolean, bitwise, and arithmetic AST mutations across the full function body with automatic RAII file restoration (`FileRestoreGuard`) and Go multi-core/`-race` scheduling.
-  4. **Failure Memory (`proven sleep` / `consolidate_memory.py`)**: Records survived-mutant diagnoses and consolidates recurring patterns into reusable `.proven/meta_axioms.json` rules.
+- **Function-Primary Skill-in-Graph (`proven skill inspect|show|catalog|add|bind`)**: Maps `SKILL.md` / `.cursor/rules` / `CLAUDE.md` directly to individual functions (`FUNC:<name>`) via AST body isolation, 1–2 hop Call-Graph propagation, and git-tracked `docs/specs/skill_graph.json`. Step 1 (`inspect`) lists **all** bound and suggested skills per function + `description` with zero Top-K cutoff; Step 2 (`show`) loads **100% untruncated** `SKILL.md` instructions for your chosen skill.
+- **Pre-Code Blueprint & Spec Lock (`proven blueprint` / `blueprint.py`)**: Extracts the full function-level `skill_map`, `docs/specs/` contracts, canonical sibling archetypes (return types & mandatory guards), layer rules, and `.env.example` keys, locking `Spec Lock`.
+- **8-Field Structured Specs & Snapshots (`proven spec` / `manage_spec.py`)**: Maintains 1-to-1 `docs/specs/<rel_path>.spec.md` (`Signature`, `Intent`, `Inputs`, `Output & Errors`, `Guards`, `Constants`, `Side Effects & Invariants`, `Canonical Cases`) with append-only snapshots and `show|search|history|diff|upsert|bootstrap|validate`.
+- **Static Code Guard (`proven check-code` / `check_code.py`)**: Verifies spec signature match, locked constants, sibling/spec guards, architecture layer boundaries, caller arity compatibility, `.env.example` keys, non-blocking unloaded-skill advisories, and AI error-handling shortcuts (`<50ms`).
+- **Blind Spec Context & AST Mutation Gate (`proven context --blind`, `proven verify-proof --mutation-check`)**: Runs two-phase spec-first testing across units, integration slices, concurrency barriers, and mutations, automatically sealing `TITANIUM_VERIFIED` spec snapshots.
 
-> **Invocation Note**: Run the wrapper scripts inside this skill's `scripts/` folder (e.g. `python <skill_dir>/scripts/scan_impact.py ...`), or call `proven` directly if it is on `PATH`. On first run after `npx skills add minhquang0407/proven`, the wrapper automatically downloads or builds the `proven` binary into `<skill_dir>/bin/`.
+> **Invocation Note**: Run the wrapper scripts inside `<skill_dir>/scripts/` (e.g. `python <skill_dir>/scripts/blueprint.py ...`) or invoke `proven` directly on `PATH`. On first run after `npx skills add minhquang0407/proven`, the wrapper downloads or builds `proven` into `<skill_dir>/bin/`.
 
 ---
 
@@ -43,55 +41,66 @@ tags:
 
 ---
 
-## Two-Phase Verification Workflow
+## Closed-Loop Agent Workflow
 
-### Stage 1: SCAN — Find Untested Changes & Config Drift
+### Stage 1: BLUEPRINT & PROGRESSIVE SKILL DISCLOSURE (Before Creating or Editing Code)
 ```bash
-python <skill_dir>/scripts/scan_impact.py --path . --fan-out --json
-# Or directly if `proven` is on PATH: proven scan --path . --fan-out --json
+python <skill_dir>/scripts/blueprint.py --file "<rel_file>" [--symbol "FUNC:<fn_name>"] --intent edit --path . --json
+# Or inspect only the skill map:
+python <skill_dir>/scripts/route_skills.py inspect --file "<rel_file>" [--symbol "FUNC:<fn_name>"] --path . --json
 ```
-- Check `config_audit.missing_env_example_keys` and report undocumented environment variable keys read by changed files.
+- **Step 1 (Choose without truncation loss)**: Review `skill_map.functions[]` (`bound_skills`, `suggested_skills`, and `description`) plus `applicable_layer_rules`, `sibling_archetype.common_guards`, and `allowed_env_keys`.
+- **Step 2 (Load 100% full rules)**: Pick only the skill(s) matching your current task goal and load the complete `SKILL.md` body:
+  ```bash
+  python <skill_dir>/scripts/route_skills.py show "<skill_id>" --path . --json
+  ```
 
-### Stage 2: PHASE A (BLIND SPEC-FIRST) — Extract Specs Without Reading Implementation
-```bash
-python <skill_dir>/scripts/get_target_context.py --target "FUNC:<target_name>" --file "<optional_rel_file>" --blind [--spec "<user_prompt_or_doc_path>"] --path . --json
-```
-- **Do not read the production implementation yet.** Write Turn-1 behavioral tests strictly from:
-  1. `discovered_specs` (external requirements, docstrings, repo docs, commit messages, and caller usage).
-  2. `missing_sibling_guards` (probe security, state, permission, or null guards enforced by sibling functions in the same module).
-  3. `inferred_invariants` (probe `0`, `-1`, empty collections/strings, `None`/`null`/`nil`, and restricted entity states).
-- If a Turn-1 spec/omission test fails against the current code, treat that failure as a candidate production bug or missing guard: **do not rewrite the test to match broken implementation output**.
+### Stage 2: SPEC-BEFORE-CODE (8-Field Contract in `docs/specs/`)
+- For new or `MEDIUM`/`HIGH`-risk logic, create or update the mirrored contract in `docs/specs/<rel_file>.spec.md` **before** editing production code:
+  ```bash
+  python <skill_dir>/scripts/manage_spec.py upsert --file "<rel_file>" --symbol "<fn_name>" \
+    --signature "<sig>" --intent "<why>" --returns "<ret>" --cases "<case1>" --path . --json
+  ```
+- Include all 8 fields (`Signature`, `Intent`, `Inputs`, `Output & Errors`, `Guards`, `Constants`, `Side Effects & Invariants`, `Canonical Cases`) so callers and blind tests need zero implementation code.
 
-### Stage 3: PHASE B (FULL IMPLEMENTATION, SLICE & CONCURRENCY) — Inspect Full Context
-```bash
-python <skill_dir>/scripts/get_target_context.py --target "FUNC:<target_name>" --file "<optional_rel_file>" --path . --json
-```
-1. **Integration Slice (`integration_slice != null`)**: Avoid mocking internal project callees (`internal_callees`), SQL queries, or JSON serialization boundaries (`io_boundaries_detected`). Write at least one real slice test using an in-memory database (e.g. `sqlite3.connect(":memory:")`), temporary directory, or real project caller (`entry_callers`, verified up to 3 call-graph hops by `verify-proof`).
-2. **Concurrency Barrier (`concurrency_risk != null`)**: Inspect `concurrency_risk.signals` and `recommended_harness`, and add a multi-worker barrier test (`threading.Barrier`, `asyncio.gather`, `Promise.all`, Go goroutines + `sync.WaitGroup` with `--pytest-args "-race"`, Rust threads, etc.) asserting exact post-concurrency invariants (no negative balances, lost updates, or race conditions).
-3. **Unverified Business Literals (`unverified_literals`)**: Do not blindly hardcode magic numbers from `source_code` as oracle truth when they appear in `unverified_literals`; surface each item under `[ORACLE_REVIEW]` in your final summary so the user can confirm the business rule.
-4. **Config Drift (`config_audit != null`)**: Surface any `config_audit.missing_env_example_keys` read by the target file in your final summary.
-5. **Do not modify production source files**: Only create or edit test files unless the user explicitly asks you to fix production bugs as well.
+### Stage 3: IMPLEMENT & STATIC GUARD (`proven check-code`)
+- Write production code conforming to `Spec Lock`, loaded skills, `applicable_layer_rules`, and `sibling_archetype`, avoiding `.unwrap()`/`.expect()`/`except: pass`/`TODO: implement`.
+- Run immediate verification (`<50ms`):
+  ```bash
+  python <skill_dir>/scripts/check_code.py --files "<rel_file>" --path . --json
+  ```
+- Resolve every error violation (`SPEC_SIGNATURE_MISMATCH`, `UNVERIFIED_BUSINESS_RULE`, `MISSING_GUARD`, `LAYER_VIOLATION`, `CALLER_SIGNATURE_BREAKAGE`, `ENV_CONFIG_DRIFT`, `AI_SHORTCUT_ANTIPATTERN`) before testing.
 
-### Stage 4: RUNTIME & AST MUTATION GATE
+### Stage 4: BLIND SPEC-FIRST TESTS & FULL CONTEXT
+1. **Phase A (`--blind`)**: Extract specs, `missing_sibling_guards`, and `inferred_invariants` without reading implementation bodies:
+   ```bash
+   python <skill_dir>/scripts/get_target_context.py --target "FUNC:<target_name>" --file "<rel_file>" --blind [--spec "<spec>"] --path . --json
+   ```
+   Write Turn-1 tests strictly from `structured_spec` / `discovered_specs`, `missing_sibling_guards`, and boundary probes (`0`, `-1`, empty, `None`). **When testing existing code**, never rewrite failing spec tests to match broken implementation output; report candidate bugs cleanly.
+2. **Phase B (Full Context)**: Inspect integration slice (`integration_slice != null` -> use real SQLite `:memory:` / callers without mocking internal callees), concurrency barriers (`concurrency_risk != null` -> spawn multi-worker Barrier tests, Go `-race`), `[ORACLE_REVIEW]` (`unverified_literals`), and `config_audit`.
+
+### Stage 5: MUTATION GATE, TEST-IN-GRAPH & SNAPSHOT SEAL
 ```bash
 python <skill_dir>/scripts/verify_runtime_proof.py \
   --target "FUNC:<target_name>" \
   --test "tests/test_<module>.py" \
+  --file "<rel_file>" \
   --mutation-check \
   --path . \
   --json
 ```
-- **`proof_grade: "TITANIUM"`** (`mutants_survived == 0`): All tested mutants were killed. Proceed to Stage 6.
-- **`proof_grade: "SILVER"`** (`mutants_survived > 0`): Inspect `mutation_proof.details` and `mutation_proof.causal_reflexion`, add assertions covering the surviving mutant, and re-run.
+- Add assertions targeting survived mutants in `mutation_proof.details` until `proof_grade == "TITANIUM"` (or run `run_arena.py`). Passing verification automatically seals `TITANIUM_VERIFIED` + `ast_sha256` into `docs/specs/.snapshots/`, records `VERIFIES_SYMBOL` + `test_*` hashes into git-tracked `docs/specs/test_graph.json`, and marks matching `LESSON` entries `resolved`.
+- **Additive Guard**: Never silently remove certified `test_*` functions or existing `Canonical Cases`. Use `manage_spec.py upsert --allow-breaking --reason "<why>"` only for intentional spec changes.
 
-### Stage 5: REPAIR & DEFECT REPORTING
-- Add assertions in the test file targeting the exact line and operator reported in `mutation_proof.details`, or run an arena round:
+### Stage 6: SKILL GRAPH, DOCTOR AUDIT & SKILL EVOLUTION
+- Discover global skills, add needed skills to `docs/specs/skill_graph.json`, bind to specific functions (`--symbol FUNC:<fn_name>`), audit drift/conflicts with `doctor.py`, or evolve Local Micro-Skills via `consolidate_memory.py --evolve-skills`:
   ```bash
-  python <skill_dir>/scripts/run_arena.py --target "FUNC:<target_name>" --test "tests/test_<module>.py" --round 1 --path . --json
+  python <skill_dir>/scripts/route_skills.py catalog --query "<keyword>" --path . --json
+  python <skill_dir>/scripts/route_skills.py add "<skill_id_or_path>" [--vendor] --file "<rel_file>" --symbol "FUNC:<fn_name>" --path . --json
+  python <skill_dir>/scripts/route_skills.py bind --skill "<skill_id>" --target "<rel_file>" --symbol "FUNC:<fn_name>" --reason "<why>" --path . --json
+  python <skill_dir>/scripts/route_skills.py create --name "<slug>" --target "<rel_file>" --symbol "FUNC:<fn_name>" --rules "<rules>" --path . --json
+  python <skill_dir>/scripts/doctor.py audit [--fix] --path . --json
+  python <skill_dir>/scripts/doctor.py migrate --from "<old_file>::FUNC:<old>" --to "<new_file>::FUNC:<new>" --path . --json
+  python <skill_dir>/scripts/doctor.py archive --target "<file>::FUNC:<old>" --path . --json
+  python <skill_dir>/scripts/consolidate_memory.py --force --meta --evolve-skills --path . --json
   ```
-- **Real Bugs, Missing Guards & Equivalent Mutants**: If a test fails due to an actual defect or omitted guard in the production source code—or if a surviving mutant stems from dead/equivalent code—keep the production file unchanged and report the exact file, line, and diagnosis (along with any `[ORACLE_REVIEW]` literals and `config_audit` warnings) to the user.
-
-### Stage 6: CONSOLIDATE — Persist Failure Rules
-```bash
-python <skill_dir>/scripts/consolidate_memory.py --force --meta --path . --json
-```
