@@ -603,13 +603,40 @@ impl MicroMutationGate {
         end_line: usize,
         max_mutants: usize,
     ) -> Vec<MutantSpec> {
+        Self::collect_mutants_for_target_with_context(
+            source_code,
+            None,
+            None,
+            start_line,
+            end_line,
+            max_mutants,
+        )
+    }
+
+    /// Context-aware variant of `collect_mutants_for_target` that uses Tree-sitter to mask
+    /// non-executable syntax (comments, strings, generics `<T>`/`>>`, type annotations, and headers).
+    pub fn collect_mutants_for_target_with_context(
+        source_code: &str,
+        rel_path: Option<&str>,
+        lang: Option<&str>,
+        start_line: usize,
+        end_line: usize,
+        max_mutants: usize,
+    ) -> Vec<MutantSpec> {
         if max_mutants == 0 {
             return Vec::new();
         }
         let lines: Vec<&str> = source_code.lines().collect();
         let s_idx = start_line.saturating_sub(1);
         let e_idx = end_line.min(lines.len());
-        let is_brace = is_brace_language_source(source_code);
+        let is_brace = if let Some(l) = lang.filter(|s| !s.trim().is_empty()) {
+            l != "python"
+        } else {
+            is_brace_language_source(source_code)
+        };
+        let ast_flags =
+            crate::ts_parser::build_ast_masked_byte_flags(source_code, rel_path, lang);
+        let base_ptr = source_code.as_ptr() as usize;
 
         let python_swaps: &[(&str, &str, &str, &str)] = &[
             (" >= ", " < ", "GtE -> Lt", "Red1_BoundaryHunter"),
@@ -777,6 +804,26 @@ impl MicroMutationGate {
                         continue;
                     }
                 }
+            }
+
+            let line_start_byte = (line.as_ptr() as usize).saturating_sub(base_ptr);
+            if let Some(ref flags) = ast_flags
+                && masked.len() == line.len()
+            {
+                let mut m_bytes = masked.into_bytes();
+                for (ch_byte_idx, ch) in line.char_indices() {
+                    let abs_start = line_start_byte + ch_byte_idx;
+                    let abs_end = abs_start + ch.len_utf8();
+                    if abs_end <= flags.len()
+                        && ch_byte_idx + ch.len_utf8() <= m_bytes.len()
+                        && flags[abs_start..abs_end].iter().any(|&f| f)
+                    {
+                        m_bytes[ch_byte_idx..ch_byte_idx + ch.len_utf8()].fill(b' ');
+                    }
+                }
+                masked = String::from_utf8(m_bytes).unwrap_or_else(|e| {
+                    String::from_utf8_lossy(e.as_bytes()).to_string()
+                });
             }
 
             let stripped_prefix = strip_python_string_prefix(trimmed);
@@ -966,9 +1013,19 @@ impl MicroMutationGate {
             .map(|f| (f.start, f.end))
             .unwrap_or((1, original_code.lines().count().max(1)));
 
+        let src_lang = Path::new(&safe_source_rel)
+            .extension()
+            .and_then(|s| s.to_str())
+            .and_then(detect_language_for_ext);
         let effective_max = max_mutants.max(1);
-        let specs =
-            Self::collect_mutants_for_target(&original_code, start_line, end_line, effective_max);
+        let specs = Self::collect_mutants_for_target_with_context(
+            &original_code,
+            Some(&safe_source_rel),
+            src_lang,
+            start_line,
+            end_line,
+            effective_max,
+        );
 
         if specs.is_empty() {
             return MutationGateResult {

@@ -15,3 +15,4 @@ pub mod oracle;
 pub mod skill_graph;
 pub mod spec_manager;
 pub mod test_graph;
+pub mod ts_parser;

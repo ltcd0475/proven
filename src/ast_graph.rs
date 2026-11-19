@@ -646,11 +646,13 @@ pub struct ParsedFileSummary {
 }
 
 pub fn parse_source_content(content: &str, rel_path: &str, lang: &str) -> ParsedFileSummary {
-    if lang == "python" {
-        parse_python_source(content, rel_path)
-    } else {
-        parse_brace_source(content, rel_path, lang)
-    }
+    crate::ts_parser::parse_file_with_treesitter(content, rel_path, lang).unwrap_or_else(|| {
+        if lang == "python" {
+            parse_python_source(content, rel_path)
+        } else {
+            parse_brace_source(content, rel_path, lang)
+        }
+    })
 }
 
 fn strip_python_inline_comment(line: &str) -> &str {
@@ -1464,6 +1466,353 @@ fn find_matching_brace_end(lines: &[&str], start_idx: usize) -> Option<usize> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct IndexedSymbol {
+    node_id: String,
+    rel_path: String,
+    dir_path: String,
+    module_name: String,
+    file_stem: String,
+    full_name: String,
+    short_name: String,
+    enclosing_class: Option<String>,
+}
+
+struct ScopedSymbolIndex {
+    by_full: HashMap<String, Vec<IndexedSymbol>>,
+    by_short: HashMap<String, Vec<IndexedSymbol>>,
+    known_scopes: HashSet<String>,
+}
+
+fn dir_from_rel(rel_path: &str) -> String {
+    Path::new(rel_path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("")
+        .replace('\\', "/")
+}
+
+fn stem_from_rel(rel_path: &str) -> String {
+    Path::new(rel_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn split_ident_words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn import_line_targets_symbol(
+    imp: &str,
+    cand_module: &str,
+    cand_rel: &str,
+    cand_stem: &str,
+    cand_short: &str,
+    cand_class: Option<&str>,
+) -> bool {
+    let norm_imp = imp.trim();
+    if norm_imp.is_empty() {
+        return false;
+    }
+    let clean_rel_no_ext = cand_rel
+        .rsplit_once('.')
+        .map(|(lhs, _)| lhs)
+        .unwrap_or(cand_rel)
+        .replace('\\', "/");
+    let full_dotted = clean_rel_no_ext
+        .trim_end_matches("/__init__")
+        .replace('/', ".");
+    let words = split_ident_words(norm_imp);
+
+    let mod_parts: Vec<&str> = cand_module.split('.').filter(|s| !s.is_empty()).collect();
+    if let Some(after_from) = norm_imp.strip_prefix("from ") {
+        let mod_spec = after_from
+            .split(" import ")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('.');
+        let sym_spec = after_from.split(" import ").nth(1).unwrap_or("").trim();
+        let mod_hit = !mod_spec.is_empty()
+            && (cand_module == mod_spec
+                || full_dotted == mod_spec
+                || format!("src.{}", cand_module) == mod_spec
+                || format!("lib.{}", cand_module) == mod_spec
+                || cand_module.ends_with(&format!(".{}", mod_spec))
+                || cand_stem == mod_spec);
+        if !mod_hit {
+            false
+        } else if sym_spec.is_empty() || sym_spec.contains('*') {
+            true
+        } else {
+            let sym_words = split_ident_words(sym_spec);
+            sym_words.contains(&cand_short)
+                || cand_class.is_some_and(|c| sym_words.contains(&c))
+                || sym_words.contains(&cand_stem)
+        }
+    } else if norm_imp.starts_with("#include") {
+        norm_imp.contains(&format!("/{}.", cand_stem))
+            || norm_imp.contains(&format!("\"{}.", cand_stem))
+            || norm_imp.contains(&format!("<{}.", cand_stem))
+            || norm_imp.contains(&clean_rel_no_ext)
+    } else if let Some(after_use) = norm_imp.strip_prefix("use ") {
+        let use_clean = after_use.trim_end_matches(';').trim();
+        let mod_hit = use_clean.contains(cand_stem)
+            || (!mod_parts.is_empty()
+                && mod_parts.iter().any(|p| *p != "src" && use_clean.contains(p)));
+        if !mod_hit {
+            false
+        } else if let Some(brace_start) = use_clean.find('{') {
+            let inside = &use_clean[brace_start..];
+            let sym_words = split_ident_words(inside);
+            sym_words.contains(&cand_short)
+                || cand_class.is_some_and(|c| sym_words.contains(&c))
+        } else {
+            let tail = use_clean.rsplit("::").next().unwrap_or("");
+            tail == "*" || tail == cand_stem || tail == cand_short || cand_class == Some(tail)
+        }
+    } else if norm_imp.starts_with("import ") {
+        let imp_body = norm_imp.trim_start_matches("import ").trim_end_matches(';');
+        if let Some((sym_part, from_part)) = imp_body.split_once(" from ") {
+            let from_clean = from_part
+                .trim()
+                .trim_matches(|c| matches!(c, '\'' | '"'));
+            let from_stem = Path::new(from_clean)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let from_norm = from_clean
+                .trim_start_matches("./")
+                .trim_start_matches("../");
+            let mod_hit = (!from_norm.is_empty() && clean_rel_no_ext.ends_with(from_norm))
+                || (!from_stem.is_empty() && from_stem == cand_stem);
+            if !mod_hit {
+                false
+            } else if sym_part.contains('*') {
+                true
+            } else {
+                let sym_words = split_ident_words(sym_part);
+                sym_words.contains(&cand_short)
+                    || cand_class.is_some_and(|c| sym_words.contains(&c))
+                    || sym_words.contains(&cand_stem)
+            }
+        } else {
+            (!cand_module.is_empty() && imp_body.contains(cand_module))
+                || (!cand_stem.is_empty() && words.contains(&cand_stem))
+        }
+    } else {
+        (!cand_module.is_empty() && norm_imp.contains(cand_module))
+            || (!cand_stem.is_empty() && words.contains(&cand_stem))
+    }
+}
+
+impl ScopedSymbolIndex {
+    fn new() -> Self {
+        Self {
+            by_full: HashMap::new(),
+            by_short: HashMap::new(),
+            known_scopes: HashSet::new(),
+        }
+    }
+
+    fn insert(&mut self, sym: IndexedSymbol) {
+        if !sym.file_stem.is_empty() {
+            self.known_scopes.insert(sym.file_stem.clone());
+        }
+        if !sym.module_name.is_empty() {
+            self.known_scopes.insert(sym.module_name.clone());
+        }
+        if let Some(ref cls) = sym.enclosing_class {
+            self.known_scopes.insert(cls.clone());
+        }
+        self.by_full
+            .entry(sym.full_name.clone())
+            .or_default()
+            .push(sym.clone());
+        self.by_short
+            .entry(sym.short_name.clone())
+            .or_default()
+            .push(sym);
+    }
+
+    fn resolve(
+        &self,
+        callee: &str,
+        caller_rel: &str,
+        caller_dir: &str,
+        caller_lang: &str,
+        caller_class: Option<&str>,
+        caller_imports: &[String],
+    ) -> Option<String> {
+        let (qualifier, target_short) = match callee.rsplit_once('.') {
+            Some((q, s)) if !q.is_empty() && !s.is_empty() => (Some(q), s),
+            _ => (None, callee),
+        };
+
+        let mut pool: Vec<&IndexedSymbol> = Vec::new();
+        if let Some(exact) = self.by_full.get(callee) {
+            for sym in exact {
+                pool.push(sym);
+            }
+        }
+        if let Some(by_s) = self.by_short.get(target_short) {
+            for sym in by_s {
+                if !pool.iter().any(|existing| existing.node_id == sym.node_id) {
+                    pool.push(sym);
+                }
+            }
+        }
+        if pool.is_empty() {
+            return None;
+        }
+
+        // Tier 1: Intra-scope resolution (same class -> same file -> same Go package dir)
+        if qualifier.is_none()
+            && let Some(c_cls) = caller_class
+        {
+            let same_cls: Vec<&IndexedSymbol> = pool
+                .iter()
+                .copied()
+                .filter(|c| c.rel_path == caller_rel && c.enclosing_class.as_deref() == Some(c_cls))
+                .collect();
+            if same_cls.len() == 1 {
+                return Some(same_cls[0].node_id.clone());
+            }
+        }
+
+        if let Some(q) = qualifier {
+            let q_tail = q.rsplit('.').next().unwrap_or(q);
+            let same_file_qual: Vec<&IndexedSymbol> = pool
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.rel_path == caller_rel
+                        && (c.enclosing_class.as_deref() == Some(q)
+                            || c.enclosing_class.as_deref() == Some(q_tail)
+                            || c.full_name == callee)
+                })
+                .collect();
+            if same_file_qual.len() == 1 {
+                return Some(same_file_qual[0].node_id.clone());
+            }
+        }
+
+        let qual_names_other_scope = qualifier.is_some_and(|q| {
+            let q_tail = q.rsplit('.').next().unwrap_or(q);
+            self.known_scopes.contains(q) || self.known_scopes.contains(q_tail)
+        });
+        let same_file: Vec<&IndexedSymbol> = pool
+            .iter()
+            .copied()
+            .filter(|c| c.rel_path == caller_rel)
+            .collect();
+        if same_file.len() == 1
+            && (qualifier.is_none()
+                || !qual_names_other_scope
+                || qualifier == Some(same_file[0].file_stem.as_str()))
+        {
+            return Some(same_file[0].node_id.clone());
+        }
+
+        if caller_lang == "go" && qualifier.is_none() {
+            let same_dir: Vec<&IndexedSymbol> = pool
+                .iter()
+                .copied()
+                .filter(|c| c.dir_path == caller_dir)
+                .collect();
+            if same_dir.len() == 1 {
+                return Some(same_dir[0].node_id.clone());
+            }
+        }
+
+        // Tier 2: Explicit import / module / class qualifier resolution
+        if let Some(q) = qualifier {
+            let q_tail = q.rsplit('.').next().unwrap_or(q);
+            let qual_matches: Vec<&IndexedSymbol> = pool
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.file_stem == q
+                        || c.file_stem == q_tail
+                        || c.module_name == q
+                        || c.module_name.ends_with(&format!(".{}", q))
+                        || c.enclosing_class.as_deref() == Some(q)
+                        || c.enclosing_class.as_deref() == Some(q_tail)
+                        || c.full_name == callee
+                })
+                .collect();
+            if qual_matches.len() == 1 {
+                return Some(qual_matches[0].node_id.clone());
+            }
+            if qual_matches.len() > 1 {
+                let imp_filtered: Vec<&IndexedSymbol> = qual_matches
+                    .into_iter()
+                    .filter(|c| {
+                        caller_imports.iter().any(|imp| {
+                            import_line_targets_symbol(
+                                imp,
+                                &c.module_name,
+                                &c.rel_path,
+                                &c.file_stem,
+                                &c.short_name,
+                                c.enclosing_class.as_deref(),
+                            )
+                        })
+                    })
+                    .collect();
+                if imp_filtered.len() == 1 {
+                    return Some(imp_filtered[0].node_id.clone());
+                }
+            }
+        }
+
+        let import_matches: Vec<&IndexedSymbol> = pool
+            .iter()
+            .copied()
+            .filter(|c| {
+                caller_imports.iter().any(|imp| {
+                    import_line_targets_symbol(
+                        imp,
+                        &c.module_name,
+                        &c.rel_path,
+                        &c.file_stem,
+                        &c.short_name,
+                        c.enclosing_class.as_deref(),
+                    )
+                })
+            })
+            .collect();
+        if import_matches.len() == 1 {
+            return Some(import_matches[0].node_id.clone());
+        }
+
+        // Tier 3: Unambiguous global fallback (rejects ambiguous unimported short names)
+        if pool.len() == 1 {
+            let sole = pool[0];
+            if let Some(q) = qualifier {
+                let q_tail = q.rsplit('.').next().unwrap_or(q);
+                let scope_points_elsewhere = (self.known_scopes.contains(q)
+                    || self.known_scopes.contains(q_tail))
+                    && sole.file_stem != q
+                    && sole.file_stem != q_tail
+                    && sole.module_name != q
+                    && sole.enclosing_class.as_deref() != Some(q)
+                    && sole.enclosing_class.as_deref() != Some(q_tail);
+                if scope_points_elsewhere {
+                    return None;
+                }
+            }
+            return Some(sole.node_id.clone());
+        }
+
+        None
+    }
+}
+
 pub fn build_repo_graph_parallel(repo_path: &Path) -> RepoGraph {
     let mut source_files: Vec<(PathBuf, String, String)> = Vec::new();
 
@@ -1514,12 +1863,26 @@ pub fn build_repo_graph_parallel(repo_path: &Path) -> RepoGraph {
         .collect();
 
     let mut graph = RepoGraph::default();
-    let mut symbol_to_node_id: HashMap<String, String> = HashMap::new();
+    let mut symbol_index = ScopedSymbolIndex::new();
     let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
+
+    let mut fn_name_counts: HashMap<String, usize> = HashMap::new();
+    let mut cls_name_counts: HashMap<String, usize> = HashMap::new();
+    for summary in &summaries {
+        for cls in &summary.classes {
+            *cls_name_counts.entry(cls.clone()).or_insert(0) += 1;
+        }
+        for fn_span in &summary.functions {
+            *fn_name_counts.entry(fn_span.name.clone()).or_insert(0) += 1;
+        }
+    }
 
     for summary in &summaries {
         let file_id = format!("FILE:{}", summary.rel_path);
         let mod_name = module_path_from_rel(&summary.rel_path);
+        let dir_path = dir_from_rel(&summary.rel_path);
+        let file_stem = stem_from_rel(&summary.rel_path);
+
         graph.nodes.insert(
             file_id.clone(),
             GraphNode {
@@ -1537,9 +1900,22 @@ pub fn build_repo_graph_parallel(repo_path: &Path) -> RepoGraph {
         );
 
         for cls in &summary.classes {
-            let cls_id = format!("CLASS:{}", cls);
-            symbol_to_node_id.insert(cls.clone(), cls_id.clone());
-            symbol_to_node_id.insert(format!("{}.{}", mod_name, cls), cls_id.clone());
+            let cls_count = cls_name_counts.get(cls).copied().unwrap_or(1);
+            let cls_id = if cls_count > 1 {
+                format!("CLASS:{}::{}", summary.rel_path, cls)
+            } else {
+                format!("CLASS:{}", cls)
+            };
+            symbol_index.insert(IndexedSymbol {
+                node_id: cls_id.clone(),
+                rel_path: summary.rel_path.clone(),
+                dir_path: dir_path.clone(),
+                module_name: mod_name.clone(),
+                file_stem: file_stem.clone(),
+                full_name: cls.clone(),
+                short_name: cls.clone(),
+                enclosing_class: Some(cls.clone()),
+            });
             graph.nodes.insert(
                 cls_id.clone(),
                 GraphNode {
@@ -1565,11 +1941,33 @@ pub fn build_repo_graph_parallel(repo_path: &Path) -> RepoGraph {
         }
 
         for fn_span in &summary.functions {
-            let fn_id = fn_span.function_id.clone();
-            let short_name = fn_span.name.split('.').next_back().unwrap_or(&fn_span.name);
-            symbol_to_node_id.insert(fn_span.name.clone(), fn_id.clone());
-            symbol_to_node_id.insert(short_name.to_string(), fn_id.clone());
-            symbol_to_node_id.insert(format!("{}.{}", mod_name, fn_span.name), fn_id.clone());
+            let fn_count = fn_name_counts.get(&fn_span.name).copied().unwrap_or(1);
+            let fn_id = if fn_count > 1 {
+                format!("FUNC:{}::{}", summary.rel_path, fn_span.name)
+            } else {
+                fn_span.function_id.clone()
+            };
+            let short_name = fn_span
+                .name
+                .split('.')
+                .next_back()
+                .unwrap_or(&fn_span.name)
+                .to_string();
+            let enclosing_class = fn_span
+                .name
+                .rsplit_once('.')
+                .map(|(cls, _)| cls.to_string());
+
+            symbol_index.insert(IndexedSymbol {
+                node_id: fn_id.clone(),
+                rel_path: summary.rel_path.clone(),
+                dir_path: dir_path.clone(),
+                module_name: mod_name.clone(),
+                file_stem: file_stem.clone(),
+                full_name: fn_span.name.clone(),
+                short_name,
+                enclosing_class,
+            });
 
             graph.nodes.insert(
                 fn_id.clone(),
@@ -1597,44 +1995,62 @@ pub fn build_repo_graph_parallel(repo_path: &Path) -> RepoGraph {
     }
 
     for summary in &summaries {
+        let caller_dir = dir_from_rel(&summary.rel_path);
         for fn_span in &summary.functions {
-            let src_id = &fn_span.function_id;
+            let fn_count = fn_name_counts.get(&fn_span.name).copied().unwrap_or(1);
+            let src_id = if fn_count > 1 {
+                format!("FUNC:{}::{}", summary.rel_path, fn_span.name)
+            } else {
+                fn_span.function_id.clone()
+            };
+            let caller_class = fn_span.name.rsplit_once('.').map(|(c, _)| c);
+
             for callee in &fn_span.calls {
-                let short = callee.split('.').next_back().unwrap_or(callee);
-                if let Some(dst_id) = symbol_to_node_id
-                    .get(callee)
-                    .or_else(|| symbol_to_node_id.get(short))
-                    && dst_id != src_id {
-                        let rel = if dst_id.starts_with("CLASS:") {
-                            "instantiates"
-                        } else {
-                            "calls"
-                        };
-                        if seen_edges.insert((src_id.clone(), dst_id.clone(), rel.to_string())) {
-                            graph.edges.push(GraphEdge {
-                                src: src_id.clone(),
-                                dst: dst_id.clone(),
-                                relation: rel.to_string(),
-                            });
-                        }
-                    }
-            }
-            for used in &fn_span.uses {
-                if let Some(dst_id) = symbol_to_node_id.get(used)
-                    && dst_id != src_id
-                        && !seen_edges.contains(&(
-                            src_id.clone(),
-                            dst_id.clone(),
-                            "instantiates".to_string(),
-                        ))
-                        && seen_edges.insert((src_id.clone(), dst_id.clone(), "uses".to_string()))
-                    {
+                if let Some(dst_id) = symbol_index.resolve(
+                    callee,
+                    &summary.rel_path,
+                    &caller_dir,
+                    &summary.language,
+                    caller_class,
+                    &summary.imports,
+                ) && dst_id != src_id
+                {
+                    let rel = if dst_id.starts_with("CLASS:") {
+                        "instantiates"
+                    } else {
+                        "calls"
+                    };
+                    if seen_edges.insert((src_id.clone(), dst_id.clone(), rel.to_string())) {
                         graph.edges.push(GraphEdge {
                             src: src_id.clone(),
                             dst: dst_id.clone(),
-                            relation: "uses".to_string(),
+                            relation: rel.to_string(),
                         });
                     }
+                }
+            }
+            for used in &fn_span.uses {
+                if let Some(dst_id) = symbol_index.resolve(
+                    used,
+                    &summary.rel_path,
+                    &caller_dir,
+                    &summary.language,
+                    caller_class,
+                    &summary.imports,
+                ) && dst_id != src_id
+                    && !seen_edges.contains(&(
+                        src_id.clone(),
+                        dst_id.clone(),
+                        "instantiates".to_string(),
+                    ))
+                    && seen_edges.insert((src_id.clone(), dst_id.clone(), "uses".to_string()))
+                {
+                    graph.edges.push(GraphEdge {
+                        src: src_id.clone(),
+                        dst: dst_id.clone(),
+                        relation: "uses".to_string(),
+                    });
+                }
             }
         }
     }
@@ -2245,12 +2661,46 @@ fn collect_callers_and_project_symbols(
         })
         .collect();
 
+    let target_mod = module_path_from_rel(resolved_rel);
+    let target_stem = stem_from_rel(resolved_rel);
+    let target_dir = dir_from_rel(resolved_rel);
+    let target_cls = clean_sym.rsplit_once('.').map(|(c, _)| c);
+    let total_short_defs = parsed
+        .functions
+        .iter()
+        .filter(|f| f.name.split('.').next_back() == Some(short_sym))
+        .count()
+        + matched_summaries
+            .iter()
+            .flat_map(|s| s.functions.iter())
+            .filter(|f| f.name.split('.').next_back() == Some(short_sym))
+            .count();
+
     for summary in &matched_summaries {
         for cls in &summary.classes {
             project_symbols
                 .entry(cls.clone())
                 .or_insert_with(|| format!("CLASS:{}", cls));
         }
+        let summary_has_own_short = !short_sym.is_empty()
+            && summary
+                .functions
+                .iter()
+                .any(|f| f.name.split('.').next_back() == Some(short_sym));
+        let imports_target = summary.imports.iter().any(|imp| {
+            import_line_targets_symbol(
+                imp,
+                &target_mod,
+                resolved_rel,
+                &target_stem,
+                short_sym,
+                target_cls,
+            )
+        });
+        let same_go_pkg =
+            summary.language == "go" && dir_from_rel(&summary.rel_path) == target_dir;
+        let stem_prefix = format!("{}.", target_stem);
+
         for f in &summary.functions {
             let f_short = f.name.split('.').next_back().unwrap_or(&f.name);
             project_symbols
@@ -2260,7 +2710,16 @@ fn collect_callers_and_project_symbols(
                 .entry(f_short.to_string())
                 .or_insert_with(|| f.function_id.clone());
 
-            if !short_sym.is_empty()
+            let has_stem_qualified_call =
+                !target_stem.is_empty() && f.calls.iter().any(|c| c.starts_with(&stem_prefix));
+            let scope_allows_cross_file = if summary_has_own_short || total_short_defs > 1 {
+                imports_target || same_go_pkg || has_stem_qualified_call
+            } else {
+                true
+            };
+
+            if scope_allows_cross_file
+                && !short_sym.is_empty()
                 && f.calls
                     .iter()
                     .any(|c| c == clean_sym || c == short_sym || c.ends_with(&dot_suffix))

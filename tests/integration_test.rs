@@ -5913,6 +5913,311 @@ fn test_gradual_mode_zero_bounce_auto_capture_vs_high_risk_strict() {
     );
 }
 
+#[test]
+fn test_treesitter_9_languages_generics_immunity_and_3_tier_scoped_call_graph() {
+    use proven::ast_graph::{build_repo_graph_parallel, parse_source_content};
+
+    // 1. 9-language Tree-sitter AST parsing verification (including .tsx JSX & C pointer declarator)
+    let py = parse_source_content(
+        "class Calculator:\n    def add(\n        self,\n        a: int,\n        b: int,\n    ) -> int:\n        \"\"\"Sum ints.\"\"\"\n        return normalize(a)\n",
+        "src/math_ops.py",
+        "python",
+    );
+    assert_eq!(py.classes, vec!["Calculator".to_string()]);
+    assert_eq!(py.functions.len(), 1);
+    assert_eq!(py.functions[0].name, "Calculator.add");
+    assert_eq!(py.functions[0].signature, "def add(self, a: int, b: int,)");
+    assert_eq!(py.functions[0].docstring, "Sum ints.");
+    assert!(py.functions[0].calls.contains(&"normalize".to_string()));
+
+    let rs = parse_source_content(
+        "use std::collections::HashMap;\npub fn compute_hash<'a>(key: &'a str) -> usize {\n    hash_bytes(key)\n}\n",
+        "src/math_ops.rs",
+        "rust",
+    );
+    assert_eq!(rs.functions[0].name, "compute_hash");
+    assert!(rs.functions[0].signature.contains("-> usize"));
+    assert!(rs.functions[0].calls.contains(&"hash_bytes".to_string()));
+
+    let go = parse_source_content(
+        "package billing\nimport \"fmt\"\ntype Ledger struct{}\nfunc (s *Ledger) PostEntry(val int) int {\n    return applyDelta(val)\n}\n",
+        "src/math_ops.go",
+        "go",
+    );
+    assert!(go.classes.contains(&"Ledger".to_string()));
+    assert_eq!(go.functions[0].name, "PostEntry");
+    assert!(go.functions[0].calls.contains(&"applyDelta".to_string()));
+
+    let ts = parse_source_content(
+        "export const formatPrice = <T>(n: number): string => {\n    return renderTag(n);\n};\n",
+        "src/ui.ts",
+        "typescript",
+    );
+    assert_eq!(ts.functions[0].name, "formatPrice");
+    assert!(ts.functions[0].calls.contains(&"renderTag".to_string()));
+
+    let tsx = parse_source_content(
+        "export function PriceTag(props: { value: number }) {\n    return <span>{formatPrice(props.value)}</span>;\n}\n",
+        "src/View.tsx",
+        "typescript",
+    );
+    assert_eq!(tsx.functions[0].name, "PriceTag");
+    assert!(tsx.functions[0].calls.contains(&"formatPrice".to_string()));
+
+    let js = parse_source_content(
+        "function computeFee(amount) {\n    return roundCents(amount);\n}\n",
+        "src/util.js",
+        "javascript",
+    );
+    assert_eq!(js.functions[0].name, "computeFee");
+    assert!(js.functions[0].calls.contains(&"roundCents".to_string()));
+
+    let c_parsed = parse_source_content(
+        "unsigned int\nfn_hash(const char *s) {\n    return mix_bits(s);\n}\n",
+        "src/hash.c",
+        "cpp",
+    );
+    assert_eq!(c_parsed.language, "cpp");
+    assert_eq!(c_parsed.functions[0].name, "fn_hash");
+    assert!(c_parsed.functions[0].calls.contains(&"mix_bits".to_string()));
+
+    let cpp_parsed = parse_source_content(
+        "#include <vector>\nclass Ledger { public: int sumItems(int n) { return addPair(n); } };\n",
+        "src/vec.cpp",
+        "cpp",
+    );
+    assert!(cpp_parsed.classes.contains(&"Ledger".to_string()));
+    assert_eq!(cpp_parsed.functions[0].name, "sumItems");
+    assert!(cpp_parsed.functions[0].calls.contains(&"addPair".to_string()));
+
+    let java_parsed = parse_source_content(
+        "import java.util.List;\npublic class Tax {\n    public int computeTax(int v) {\n        return scaleRate(v);\n    }\n}\n",
+        "src/Tax.java",
+        "java",
+    );
+    assert!(java_parsed.classes.contains(&"Tax".to_string()));
+    assert_eq!(java_parsed.functions[0].name, "computeTax");
+    assert!(java_parsed.functions[0].calls.contains(&"scaleRate".to_string()));
+
+    let cs_parsed = parse_source_content(
+        "using System;\npublic class Service {\n    public bool CheckLimit(int x) {\n        return VerifyRange(x);\n    }\n}\n",
+        "src/Service.cs",
+        "csharp",
+    );
+    assert!(cs_parsed.classes.contains(&"Service".to_string()));
+    assert_eq!(cs_parsed.functions[0].name, "CheckLimit");
+    assert!(cs_parsed.functions[0].calls.contains(&"VerifyRange".to_string()));
+
+    // 2. AST Generics `<T>` & nested `>>` mutation immunity across Rust/TS/C++/Java/C#
+    let rs_gen = r#"pub fn sync_batch<T: Ord>(cache: HashMap< String, Vec< T > >, count: usize) -> bool {
+    let _bucket: HashMap< String, Vec< T > > = cache;
+    if count >= 10 {
+        return true;
+    }
+    false
+}
+"#;
+    let rs_muts = MicroMutationGate::collect_mutants_for_target_with_context(
+        rs_gen,
+        Some("src/batch.rs"),
+        Some("rust"),
+        1,
+        7,
+        20,
+    );
+    assert!(!rs_muts.is_empty());
+    assert!(
+        rs_muts.iter().all(|m| m.line >= 3),
+        "Rust `<T>` / `>>` generic lines must never be mutated: {:?}",
+        rs_muts
+    );
+
+    let ts_gen = r#"export function mergeBuckets<T>(grid: Array< Array< T > >, count: number): boolean {
+    const copy: Array< Array< T > > = grid;
+    if (count >= 10) {
+        return true;
+    }
+    return copy.length > 0;
+}
+"#;
+    let ts_muts = MicroMutationGate::collect_mutants_for_target_with_context(
+        ts_gen,
+        Some("src/grid.ts"),
+        Some("typescript"),
+        1,
+        7,
+        20,
+    );
+    assert!(!ts_muts.is_empty());
+    assert!(
+        ts_muts.iter().all(|m| m.line >= 3),
+        "TypeScript `<T>` / `>>` generic lines must never be mutated: {:?}",
+        ts_muts
+    );
+
+    let cpp_gen = r#"int checkPairs(std::vector< std::pair< int, int > > items, int count) {
+    std::vector< std::pair< int, int > > local = items;
+    if (count >= 10) {
+        return 1;
+    }
+    return 0;
+}
+"#;
+    let cpp_muts = MicroMutationGate::collect_mutants_for_target_with_context(
+        cpp_gen,
+        Some("src/pairs.cpp"),
+        Some("cpp"),
+        1,
+        7,
+        20,
+    );
+    assert!(!cpp_muts.is_empty());
+    assert!(
+        cpp_muts.iter().all(|m| m.line >= 3),
+        "C++ `< int, int > >` template lines must never be mutated: {:?}",
+        cpp_muts
+    );
+
+    let java_gen = r#"public class Registry {
+    public boolean hasQuota(Map< String, List< Integer > > table, int count) {
+        Map< String, List< Integer > > copy = table;
+        if (count >= 10) {
+            return true;
+        }
+        return false;
+    }
+}
+"#;
+    let java_muts = MicroMutationGate::collect_mutants_for_target_with_context(
+        java_gen,
+        Some("src/Registry.java"),
+        Some("java"),
+        2,
+        8,
+        20,
+    );
+    assert!(!java_muts.is_empty());
+    assert!(
+        java_muts.iter().all(|m| m.line >= 4),
+        "Java `< String, List< Integer > >` generic lines must never be mutated: {:?}",
+        java_muts
+    );
+
+    let cs_gen = r#"public class Store {
+    public bool HasQuota(Dictionary< string, List< int > > map, int count) {
+        Dictionary< string, List< int > > local = map;
+        if (count >= 10) {
+            return true;
+        }
+        return false;
+    }
+}
+"#;
+    let cs_muts = MicroMutationGate::collect_mutants_for_target_with_context(
+        cs_gen,
+        Some("src/Store.cs"),
+        Some("csharp"),
+        2,
+        8,
+        20,
+    );
+    assert!(!cs_muts.is_empty());
+    assert!(
+        cs_muts.iter().all(|m| m.line >= 4),
+        "C# `< string, List< int > >` generic lines must never be mutated: {:?}",
+        cs_muts
+    );
+
+    // 3. 3-Tier Scoped Call-Graph Disambiguation across 3 colliding modules
+    let dir = tempdir().unwrap();
+    let repo_root = dir.path();
+    fs::create_dir_all(repo_root.join("src")).unwrap();
+
+    fs::write(
+        repo_root.join("src/ledger.py"),
+        "def commit_entry(x: int) -> int:\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("src/auth.py"),
+        "def commit_entry(x: int) -> int:\n    return x + 2\n\ndef rotate_token(x: int) -> int:\n    return commit_entry(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("src/audit.py"),
+        "def commit_entry(x: int) -> int:\n    return x + 3\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("src/telemetry.py"),
+        "def flush_telemetry(x: int) -> int:\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("src/checkout.py"),
+        "from src.ledger import commit_entry\n\ndef checkout_order(x: int) -> int:\n    return commit_entry(x) + flush_telemetry(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("src/orphan.py"),
+        "def orphan_caller(x: int) -> int:\n    return commit_entry(x)\n",
+    )
+    .unwrap();
+
+    let graph = build_repo_graph_parallel(repo_root);
+    assert!(graph.nodes.contains_key("FUNC:src/ledger.py::commit_entry"));
+    assert!(graph.nodes.contains_key("FUNC:src/auth.py::commit_entry"));
+    assert!(graph.nodes.contains_key("FUNC:src/audit.py::commit_entry"));
+
+    let rotate_calls: Vec<&str> = graph
+        .edges
+        .iter()
+        .filter(|e| e.src == "FUNC:rotate_token" && e.relation == "calls")
+        .map(|e| e.dst.as_str())
+        .collect();
+    assert_eq!(
+        rotate_calls,
+        vec!["FUNC:src/auth.py::commit_entry"],
+        "Tier 1 intra-file caller must target only src/auth.py::commit_entry"
+    );
+
+    let checkout_calls: Vec<&str> = graph
+        .edges
+        .iter()
+        .filter(|e| e.src == "FUNC:checkout_order" && e.relation == "calls")
+        .map(|e| e.dst.as_str())
+        .collect();
+    assert!(
+        checkout_calls.contains(&"FUNC:src/ledger.py::commit_entry"),
+        "Tier 2 explicit import must route checkout_order -> src/ledger.py::commit_entry: {:?}",
+        checkout_calls
+    );
+    assert!(
+        checkout_calls.contains(&"FUNC:flush_telemetry"),
+        "Tier 3 unique global symbol flush_telemetry must still resolve: {:?}",
+        checkout_calls
+    );
+    assert!(
+        !checkout_calls.contains(&"FUNC:src/auth.py::commit_entry")
+            && !checkout_calls.contains(&"FUNC:src/audit.py::commit_entry"),
+        "Explicitly imported checkout_order must never leak edges to auth/audit: {:?}",
+        checkout_calls
+    );
+
+    let orphan_calls: Vec<&str> = graph
+        .edges
+        .iter()
+        .filter(|e| e.src == "FUNC:orphan_caller" && e.relation == "calls")
+        .map(|e| e.dst.as_str())
+        .collect();
+    assert!(
+        orphan_calls.is_empty(),
+        "Ambiguous unimported call in orphan.py must produce zero false edges: {:?}",
+        orphan_calls
+    );
+}
+
+
 
 
 
