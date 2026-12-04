@@ -6217,6 +6217,282 @@ fn test_treesitter_9_languages_generics_immunity_and_3_tier_scoped_call_graph() 
     );
 }
 
+#[test]
+fn test_governance_v12_read_spec_cards_bash_nudge_and_role_firewall() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("docs/specs/src")).unwrap();
+
+    ProvenConfig::default().save(root).unwrap();
+    let _ = install_hooks(root, "all");
+    let claude_cfg = fs::read_to_string(root.join(".claude/settings.json")).unwrap();
+    assert!(
+        claude_cfg.contains("Write|Edit|MultiEdit|Bash"),
+        "Claude PostToolUse hook must include Bash matcher: {}",
+        claude_cfg
+    );
+    let cursor_cfg = fs::read_to_string(root.join(".cursor/hooks.json")).unwrap();
+    assert!(
+        cursor_cfg.contains("afterShellExecution"),
+        "Cursor hooks.json must include afterShellExecution: {}",
+        cursor_cfg
+    );
+
+    // 1. Inline Function Spec Card on Read + offset/limit filtering + SPEC_DRIFT detection
+    let pricing_v1 = "def calc_discount(amount: int) -> int:\n    if amount >= 100:\n        return amount - 10\n    return amount\n\ndef calc_tax(amount: int) -> int:\n    if amount > 0:\n        return amount // 10\n    return 0\n";
+    fs::write(root.join("src/pricing.py"), pricing_v1).unwrap();
+    fs::write(
+        root.join("docs/specs/src/pricing.py.spec.md"),
+        r#"# Module Spec: `src/pricing.py`
+- **Domain**: Pricing rules
+
+## FUNC:calc_discount
+- **Signature**: `def calc_discount(amount: int) -> int`
+- **Intent**: Apply flat 10 discount at or above 100
+- **Inputs**:
+  - `amount: int` — order total
+- **Output & Errors**:
+  - **Returns**: `int` discounted total
+- **Guards**: amount >= 100 threshold
+- **Constants**: `100`, `10`
+- **Side Effects & Invariants**: pure deterministic math
+- **Canonical Cases**:
+  - `(100) -> 90`
+  - `(99) -> 99`
+
+## FUNC:calc_tax
+- **Signature**: `def calc_tax(amount: int) -> int`
+- **Intent**: Compute 10 percent integer tax
+- **Inputs**:
+  - `amount: int` — taxable subtotal
+- **Output & Errors**:
+  - **Returns**: `int` integer tax
+- **Guards**: amount > 0
+- **Constants**: `10`
+- **Side Effects & Invariants**: pure
+- **Canonical Cases**:
+  - `(50) -> 5`
+  - `(0) -> 0`
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_pricing.py"),
+        "from src.pricing import calc_discount, calc_tax\n\ndef test_discount():\n    assert calc_discount(100) == 90\n    assert calc_discount(99) == 99\n\ndef test_tax():\n    assert calc_tax(50) == 5\n    assert calc_tax(0) == 0\n",
+    )
+    .unwrap();
+
+    let proof_disc = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:calc_discount",
+        "tests/test_pricing.py",
+        Some("src/pricing.py"),
+        true,
+        6,
+        None,
+    );
+    assert_eq!(proof_disc.proof_grade, "TITANIUM");
+
+    // Read only lines 1..=4 (calc_discount) -> must show calc_discount [TITANIUM] + Canonical Cases and exclude calc_tax
+    let read_slice = serde_json::json!({
+        "tool_name": "Read",
+        "tool_input": { "file_path": "src/pricing.py", "offset": 1, "limit": 4 }
+    })
+    .to_string();
+    let r_slice = run_hook_event(root, "pre-tool", &read_slice);
+    assert_eq!(r_slice.exit_code, 0);
+    let ctx_slice = r_slice
+        .stdout_json
+        .as_ref()
+        .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+        .unwrap_or("");
+    assert!(
+        ctx_slice.contains("FUNC:calc_discount")
+            && ctx_slice.contains("[TITANIUM]")
+            && ctx_slice.contains("(100) -> 90"),
+        "Read slice must inline full Spec Card for calc_discount: {}",
+        ctx_slice
+    );
+    assert!(
+        !ctx_slice.contains("FUNC:calc_tax"),
+        "Read slice (L1-L4) must exclude out-of-range FUNC:calc_tax: {}",
+        ctx_slice
+    );
+
+    // Mutate calc_discount on disk after TITANIUM seal -> Read must immediately flag [SPEC_DRIFT]
+    let pricing_drifted = pricing_v1.replace("return amount - 10", "return amount - 15");
+    fs::write(root.join("src/pricing.py"), &pricing_drifted).unwrap();
+    let post_edit = serde_json::json!({
+        "tool_name": "Write",
+        "tool_input": { "file_path": "src/pricing.py", "content": pricing_drifted }
+    })
+    .to_string();
+    let _ = run_hook_event(root, "post-tool", &post_edit);
+
+    let r_drift = run_hook_event(root, "pre-tool", &read_slice);
+    let ctx_drift = r_drift
+        .stdout_json
+        .as_ref()
+        .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+        .unwrap_or("");
+    assert!(
+        ctx_drift.contains("[SPEC_DRIFT"),
+        "Modified function after TITANIUM seal must show [SPEC_DRIFT] on Read: {}",
+        ctx_drift
+    );
+
+    // 2. Adaptive >5 Function Full-File Read Budget
+    let mut many_src = String::new();
+    let mut many_spec = String::from("# Module Spec: `src/many.py`\n- **Domain**: Many funcs\n\n");
+    for i in 1..=7 {
+        many_src.push_str(&format!("def op_{i}(x: int) -> int:\n    if x >= {i}:\n        return x + {i}\n    return 0\n\n"));
+        many_spec.push_str(&format!(
+            "## FUNC:op_{i}\n- **Signature**: `def op_{i}(x: int) -> int`\n- **Intent**: Operation number {i}\n- **Inputs**:\n  - `x: int` — val\n- **Output & Errors**:\n  - **Returns**: `int`\n- **Guards**: none\n- **Constants**: `{i}`\n- **Side Effects & Invariants**: pure\n- **Canonical Cases**:\n  - `({i}) -> {}`\n\n",
+            i * 2
+        ));
+    }
+    fs::write(root.join("src/many.py"), &many_src).unwrap();
+    fs::write(root.join("docs/specs/src/many.py.spec.md"), &many_spec).unwrap();
+    let read_many = serde_json::json!({
+        "tool_name": "Read",
+        "tool_input": { "file_path": "src/many.py" }
+    })
+    .to_string();
+    let r_many = run_hook_event(root, "pre-tool", &read_many);
+    let ctx_many = r_many
+        .stdout_json
+        .as_ref()
+        .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+        .unwrap_or("");
+    assert!(
+        ctx_many.contains("adaptive budget") && ctx_many.contains("- FUNC:op_1"),
+        "Full-file Read on >5 clean functions must use compact 1-line digest: {}",
+        ctx_many
+    );
+
+    // 3. PostToolUse Bash Test-Runner Nudge (raw pytest -> nudge; proven verify-proof -> silent)
+    let bash_pytest = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": "pytest tests/test_pricing.py -q" }
+    })
+    .to_string();
+    let r_nudge = run_hook_event(root, "post-tool", &bash_pytest);
+    assert_eq!(r_nudge.exit_code, 0);
+    let nudge_ctx = r_nudge
+        .stdout_json
+        .as_ref()
+        .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+        .unwrap_or("");
+    assert!(
+        nudge_ctx.contains("PROVEN TEST GOVERNANCE NUDGE")
+            && nudge_ctx.contains("FUNC:calc_discount"),
+        "Raw pytest after production edit must emit governance nudge: {}",
+        nudge_ctx
+    );
+
+    let bash_proven = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": "proven verify-proof --target FUNC:calc_discount --test tests/test_pricing.py --mutation-check" }
+    })
+    .to_string();
+    let r_proven_cmd = run_hook_event(root, "post-tool", &bash_proven);
+    assert_eq!(r_proven_cmd.exit_code, 0);
+    assert!(
+        r_proven_cmd.stdout_json.is_none(),
+        "Running proven verify-proof directly must not emit redundant nudge: {:?}",
+        r_proven_cmd.stdout_json
+    );
+
+    // 4. Multi-Agent Role Firewall (architect / coder / verifier_blind / verifier)
+    let arch_spec = serde_json::json!({
+        "agent_role": "architect",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "docs/specs/src/pricing.py.spec.md", "content": "# spec" }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &arch_spec).exit_code, 0);
+
+    let arch_code = serde_json::json!({
+        "agent_role": "architect",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "src/pricing.py", "content": "def x(): pass\n" }
+    })
+    .to_string();
+    let r_arch_block = run_hook_event(root, "pre-tool", &arch_code);
+    assert_eq!(r_arch_block.exit_code, 2);
+    assert_eq!(
+        r_arch_block.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+        Some("ROLE_FIREWALL_VIOLATION")
+    );
+
+    let coder_test = serde_json::json!({
+        "agent_role": "coder",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "tests/test_pricing.py", "content": "assert True\n" }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &coder_test).exit_code, 2);
+
+    let coder_spec = serde_json::json!({
+        "agent_role": "coder",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "docs/specs/src/pricing.py.spec.md", "content": "# tamper" }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &coder_spec).exit_code, 2);
+
+    let coder_src = serde_json::json!({
+        "agent_role": "coder",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "src/pricing.py", "content": pricing_v1 }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &coder_src).exit_code, 0);
+
+    let blind_read_src = serde_json::json!({
+        "agent_role": "verifier_blind",
+        "tool_name": "Read",
+        "tool_input": { "file_path": "src/pricing.py" }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &blind_read_src).exit_code, 2);
+
+    let blind_read_spec = serde_json::json!({
+        "agent_role": "verifier_blind",
+        "tool_name": "Read",
+        "tool_input": { "file_path": "docs/specs/src/pricing.py.spec.md" }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &blind_read_spec).exit_code, 0);
+
+    let blind_write_test = serde_json::json!({
+        "agent_role": "verifier_blind",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "tests/test_new_case.py", "content": "def test_ok(): assert 1 == 1\n" }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &blind_write_test).exit_code, 0);
+
+    let ver_read_src = serde_json::json!({
+        "agent_role": "verifier",
+        "tool_name": "Read",
+        "tool_input": { "file_path": "src/pricing.py" }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &ver_read_src).exit_code, 0);
+
+    let ver_write_src = serde_json::json!({
+        "agent_role": "verifier",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "src/pricing.py", "content": pricing_v1 }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &ver_write_src).exit_code, 2);
+}
+
+
 
 
 

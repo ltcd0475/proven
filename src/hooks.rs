@@ -57,9 +57,34 @@ fn resolve_hook_rel_path(repo_path: &Path, raw_path: &str) -> Option<String> {
     sanitize_repo_relative_path(repo_path, &rel_candidate)
 }
 
-fn extract_hook_fields(stdin_payload: &str) -> (String, String, Option<String>, bool) {
+#[derive(Debug, Clone, Default)]
+struct HookInputFields {
+    tool_name: String,
+    raw_file: String,
+    proposed: Option<String>,
+    is_full_file: bool,
+    read_range: Option<(usize, usize)>,
+    shell_command: Option<String>,
+    agent_role: Option<String>,
+}
+
+fn parse_usize_json(v: &Value) -> Option<usize> {
+    v.as_u64()
+        .map(|n| n as usize)
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
+}
+
+fn extract_hook_fields(stdin_payload: &str) -> HookInputFields {
+    let env_role = std::env::var("PROVEN_AGENT_ROLE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !matches!(s.as_str(), "single" | "default" | "none"));
+
     let Ok(val) = serde_json::from_str::<Value>(stdin_payload) else {
-        return (String::new(), String::new(), None, false);
+        return HookInputFields {
+            agent_role: env_role,
+            ..HookInputFields::default()
+        };
     };
     let tool_name = val["tool_name"]
         .as_str()
@@ -93,7 +118,181 @@ fn extract_hook_fields(stdin_payload: &str) -> (String, String, Option<String>, 
         (None, false)
     };
 
-    (tool_name, raw_file, proposed, is_full_file)
+    let offset_opt = parse_usize_json(&val["tool_input"]["offset"])
+        .or_else(|| parse_usize_json(&val["offset"]));
+    let limit_opt = parse_usize_json(&val["tool_input"]["limit"])
+        .or_else(|| parse_usize_json(&val["limit"]));
+    let start_opt = parse_usize_json(&val["tool_input"]["start_line"])
+        .or_else(|| parse_usize_json(&val["tool_input"]["StartLine"]))
+        .or_else(|| parse_usize_json(&val["start_line"]))
+        .or_else(|| parse_usize_json(&val["StartLine"]));
+    let end_opt = parse_usize_json(&val["tool_input"]["end_line"])
+        .or_else(|| parse_usize_json(&val["tool_input"]["EndLine"]))
+        .or_else(|| parse_usize_json(&val["end_line"]))
+        .or_else(|| parse_usize_json(&val["EndLine"]));
+
+    let read_range = match (offset_opt, limit_opt) {
+        (Some(off), Some(lim)) if lim > 0 => {
+            let s = off.max(1);
+            let e = s.saturating_add(lim.saturating_sub(1));
+            Some((s, e))
+        }
+        (Some(off), None) => Some((off.max(1), usize::MAX)),
+        (None, Some(lim)) if lim > 0 => Some((1, lim)),
+        _ => match (start_opt, end_opt) {
+            (Some(s), Some(e)) => Some((s.max(1), e.max(s.max(1)))),
+            (Some(s), None) => Some((s.max(1), usize::MAX)),
+            (None, Some(e)) => Some((1, e.max(1))),
+            (None, None) => None,
+        },
+    };
+
+    let shell_command = val["tool_input"]["command"]
+        .as_str()
+        .or_else(|| val["tool_input"]["cmd"].as_str())
+        .or_else(|| val["command"].as_str())
+        .or_else(|| val["cmd"].as_str())
+        .map(ToString::to_string);
+
+    let payload_role = val["agent_role"]
+        .as_str()
+        .or_else(|| val["tool_input"]["agent_role"].as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && !matches!(s.as_str(), "single" | "default" | "none"));
+
+    HookInputFields {
+        tool_name,
+        raw_file,
+        proposed,
+        is_full_file,
+        read_range,
+        shell_command,
+        agent_role: payload_role.or(env_role),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enforce_agent_role_firewall(
+    role: &str,
+    rel_file: &str,
+    is_read: bool,
+    is_write: bool,
+    is_spec_doc: bool,
+    is_test_doc: bool,
+    is_skill_doc: bool,
+    is_non_code_doc: bool,
+) -> Option<HookOutcome> {
+    let block = |reason: String| -> HookOutcome {
+        HookOutcome {
+            exit_code: 2,
+            stdout_json: Some(json!({
+                "decision": "block",
+                "code": "ROLE_FIREWALL_VIOLATION",
+                "role": role,
+                "reason": reason,
+            })),
+            stderr_msg: Some(reason),
+        }
+    };
+
+    match role {
+        "architect" | "planner" => {
+            if is_write && !is_spec_doc {
+                return Some(block(format!(
+                    "PROVEN ROLE FIREWALL (`{}`): Architect/Planner may only write `docs/specs/**` contracts; blocked write to `{}`.",
+                    role, rel_file
+                )));
+            }
+        }
+        "coder" | "worker" => {
+            if is_write && (is_spec_doc || is_test_doc) {
+                return Some(block(format!(
+                    "PROVEN ROLE FIREWALL (`{}`): Coder/Worker may not tamper with specs or tests (`{}`); hand off spec/test changes to Architect or Verifier.",
+                    role, rel_file
+                )));
+            }
+        }
+        "verifier_blind" => {
+            if is_read && !is_spec_doc && !is_test_doc && !is_skill_doc && !is_non_code_doc {
+                return Some(block(format!(
+                    "PROVEN ROLE FIREWALL (`verifier_blind`): Blind Verifier cannot read production source `{}` during Spec-First Phase A. Read `docs/specs/**` or use `proven context --blind`.",
+                    rel_file
+                )));
+            }
+            if is_write && !is_test_doc {
+                return Some(block(format!(
+                    "PROVEN ROLE FIREWALL (`verifier_blind`): Verifier may only write test files; blocked write to `{}`.",
+                    rel_file
+                )));
+            }
+        }
+        "verifier" if is_write && !is_test_doc => {
+            return Some(block(format!(
+                "PROVEN ROLE FIREWALL (`verifier`): Verifier may only write test files; blocked write to `{}`.",
+                rel_file
+            )));
+        }
+        _ => {}
+    }
+
+    None
+}
+
+fn is_raw_test_runner_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    if lower.contains("proven")
+        || lower.contains("verify_runtime_proof")
+        || lower.contains("run_arena")
+        || lower.contains("selftest")
+    {
+        return false;
+    }
+
+    for seg in lower.split([';', '|', '&', '\n']) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        for (i, tok) in tokens.iter().enumerate() {
+            let base = tok
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(tok)
+                .trim_end_matches(".exe")
+                .trim_end_matches(".cmd")
+                .trim_end_matches(".bat");
+            if matches!(base, "pytest" | "py.test" | "vitest" | "jest") {
+                return true;
+            }
+            if matches!(base, "cargo" | "go" | "dotnet" | "mvn" | "gradle" | "gradlew")
+                && tokens.get(i + 1) == Some(&"test")
+            {
+                return true;
+            }
+            if matches!(base, "node" | "tsx")
+                && tokens[i + 1..].contains(&"--test")
+            {
+                return true;
+            }
+            if matches!(base, "python" | "python3" | "py")
+                && tokens.get(i + 1) == Some(&"-m")
+                && tokens
+                    .get(i + 2)
+                    .is_some_and(|m| matches!(*m, "pytest" | "unittest"))
+            {
+                return true;
+            }
+            if base == "uv"
+                && tokens.get(i + 1) == Some(&"run")
+                && tokens
+                    .get(i + 2)
+                    .is_some_and(|m| matches!(*m, "pytest" | "py.test"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn extract_proposed_full_test_content(
@@ -276,6 +475,181 @@ fn format_blueprint_brief(bp: &crate::models::CodeBlueprint) -> String {
     lines.join("\n")
 }
 
+fn format_read_blueprint_brief(
+    repo_path: &Path,
+    rel_file: &str,
+    bp: &crate::models::CodeBlueprint,
+    read_range: Option<(usize, usize)>,
+) -> String {
+    let mut out = format_blueprint_brief(bp);
+    let abs = repo_path.join(rel_file);
+    let Some(content) = read_bounded_source_file(&abs) else {
+        return out;
+    };
+    let ext = abs.extension().and_then(|s| s.to_str()).unwrap_or("py");
+    let Some(lang) = detect_language_for_ext(ext) else {
+        return out;
+    };
+
+    let parsed = parse_source_content(&content, rel_file, lang);
+    let matched_fns: Vec<&crate::models::FunctionSpan> = parsed
+        .functions
+        .iter()
+        .filter(|f| {
+            let short = f.name.split('.').next_back().unwrap_or(&f.name);
+            if short.starts_with("test_") {
+                return false;
+            }
+            if let Some((rs, re)) = read_range {
+                f.end >= rs && f.start <= re
+            } else {
+                true
+            }
+        })
+        .collect();
+
+    if matched_fns.is_empty() {
+        return out;
+    }
+
+    let snaps = load_snapshots_for_source(repo_path, rel_file);
+    let test_store = crate::test_graph::load_test_graph_store(repo_path);
+    let norm_rel = normalize_rel_path(rel_file);
+    let expand_all = read_range.is_some() || matched_fns.len() <= 5;
+
+    let mut card_lines = Vec::new();
+    match read_range {
+        Some((rs, re)) if re < usize::MAX => card_lines.push(format!(
+            "\nInline Function Spec Cards (L{}-L{}, {} matched):",
+            rs,
+            re,
+            matched_fns.len()
+        )),
+        Some((rs, _)) => card_lines.push(format!(
+            "\nInline Function Spec Cards (from L{}, {} matched):",
+            rs,
+            matched_fns.len()
+        )),
+        None => card_lines.push(format!(
+            "\nInline Function Spec Cards ({} functions, adaptive budget):",
+            matched_fns.len()
+        )),
+    }
+
+    for fn_span in &matched_fns {
+        let short = fn_span.name.split('.').next_back().unwrap_or(&fn_span.name);
+        let ast_hash = sha256_hex(fn_span.source.as_bytes());
+        let contract = bp.structured_specs.iter().find(|fc| {
+            fc.symbol == fn_span.name || fc.symbol.split('.').next_back() == Some(short)
+        });
+
+        let latest_snap = snaps.iter().rev().find(|s| {
+            let c = s.symbol_id.strip_prefix("FUNC:").unwrap_or(&s.symbol_id);
+            c == short || c == fn_span.name
+        });
+        let latest_tb = test_store.bindings.iter().find(|tb| {
+            normalize_rel_path(&tb.source_file) == norm_rel
+                && crate::skill_graph::symbols_match(&tb.symbol_id, &fn_span.name)
+        });
+
+        let mut is_drift = false;
+        let status_badge = if let Some(snap) = latest_snap
+            && let Some(ref sealed) = snap.ast_sha256
+            && sealed != &ast_hash
+        {
+            is_drift = true;
+            format!(
+                "[SPEC_DRIFT ({}->{})]",
+                &sealed[..sealed.len().min(8)],
+                &ast_hash[..ast_hash.len().min(8)]
+            )
+        } else if let Some(tb) = latest_tb
+            && tb.ast_sha256 != ast_hash
+        {
+            is_drift = true;
+            format!(
+                "[SPEC_DRIFT ({}->{})]",
+                &tb.ast_sha256[..tb.ast_sha256.len().min(8)],
+                &ast_hash[..ast_hash.len().min(8)]
+            )
+        } else if latest_snap.is_some_and(|s| {
+            s.verification_state == "TITANIUM_VERIFIED"
+                && s.ast_sha256.as_deref() == Some(ast_hash.as_str())
+        }) || latest_tb.is_some_and(|tb| tb.proof_grade == "TITANIUM" && tb.ast_sha256 == ast_hash)
+        {
+            "[TITANIUM]".to_string()
+        } else if latest_snap.is_some_and(|s| {
+            s.verification_state == "SILVER_VERIFIED"
+                && s.ast_sha256.as_deref() == Some(ast_hash.as_str())
+        }) || latest_tb.is_some_and(|tb| tb.proof_grade == "SILVER" && tb.ast_sha256 == ast_hash)
+        {
+            "[SILVER]".to_string()
+        } else if contract.is_some_and(|c| c.is_legacy_unverified) {
+            "[LEGACY_DRAFT]".to_string()
+        } else if contract.is_some() {
+            "[DRAFT_SPEC]".to_string()
+        } else {
+            "[UNSPECIFIED]".to_string()
+        };
+
+        let lessons = crate::memory_cls::GraphMemoryManager::get_pinned_lessons(
+            repo_path,
+            Some(&fn_span.function_id),
+        );
+        let expand_full = expand_all || is_drift || !lessons.is_empty();
+
+        if expand_full {
+            card_lines.push(format!(
+                "  ### FUNC:{} (L{}-L{}) {}",
+                fn_span.name, fn_span.start, fn_span.end, status_badge
+            ));
+            if let Some(c) = contract {
+                if !c.intent.trim().is_empty() {
+                    card_lines.push(format!("    Intent: {}", c.intent.trim()));
+                }
+                if !c.guards.is_empty() {
+                    card_lines.push(format!("    Guards: {}", c.guards.join("; ")));
+                }
+                if !c.constants.is_empty() {
+                    card_lines.push(format!("    Constants: {}", c.constants.join(", ")));
+                }
+                let inv = c.side_effects_and_invariants.trim();
+                if !inv.is_empty() && !inv.eq_ignore_ascii_case("none") {
+                    card_lines.push(format!("    Invariants: {}", inv));
+                }
+                if !c.canonical_cases.is_empty() {
+                    let cases: Vec<&str> =
+                        c.canonical_cases.iter().take(4).map(String::as_str).collect();
+                    card_lines.push(format!("    Canonical Cases: {}", cases.join(" | ")));
+                }
+            } else {
+                card_lines.push("    Spec: none (run `proven spec upsert` to lock contract)".to_string());
+            }
+            for lesson in lessons.iter().take(2) {
+                card_lines.push(format!("    CLS Pitfall: {}", lesson.lesson));
+            }
+        } else {
+            let intent_brief = contract
+                .map(|c| c.intent.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("no spec contract");
+            card_lines.push(format!(
+                "  - FUNC:{} (L{}-L{}) {}: {}",
+                fn_span.name, fn_span.start, fn_span.end, status_badge, intent_brief
+            ));
+        }
+    }
+
+    if !expand_all {
+        card_lines.push(
+            "  (Read with offset/limit or run `proven spec show FUNC:<name>` to expand full 8-field cards.)"
+                .to_string(),
+        );
+    }
+    out.push_str(&card_lines.join("\n"));
+    out
+}
+
 fn compute_file_fn_hashes(
     repo_path: &Path,
     rel_file: &str,
@@ -402,13 +776,99 @@ fn gather_modified_source_files(repo_path: &Path, state: &SessionState) -> Vec<S
     out
 }
 
+fn collect_unverified_modified_function_cmds(
+    repo_path: &Path,
+    state: &SessionState,
+    test_store: &crate::test_graph::TestGraphStore,
+    candidates: &[String],
+) -> Vec<String> {
+    let mut missing_verify_cmds = Vec::new();
+    for rel_file in candidates {
+        let abs = repo_path.join(rel_file);
+        let Some(content) = read_bounded_source_file(&abs) else {
+            continue;
+        };
+        let f_risk = assess_file_risk_tier(repo_path, rel_file, Some(&content), 0);
+        if f_risk == "LOW" {
+            continue;
+        }
+        let ext = abs.extension().and_then(|s| s.to_str()).unwrap_or("py");
+        let Some(lang) = detect_language_for_ext(ext) else {
+            continue;
+        };
+        let parsed = parse_source_content(&content, rel_file, lang);
+        let snaps = load_snapshots_for_source(repo_path, rel_file);
+
+        for fn_span in &parsed.functions {
+            let short = fn_span.name.split('.').next_back().unwrap_or(&fn_span.name);
+            if short.starts_with("test_")
+                || matches!(short, "__init__" | "__repr__" | "new" | "default")
+            {
+                continue;
+            }
+            let reg_tests = crate::test_graph::get_registered_test_files(
+                repo_path,
+                rel_file,
+                Some(&fn_span.name),
+            );
+            let target_test = reg_tests
+                .first()
+                .cloned()
+                .unwrap_or_else(|| suggest_test_file(rel_file));
+            let ast_hash = sha256_hex(fn_span.source.as_bytes());
+            let in_session = state
+                .verified_targets
+                .get(&format!("{}::{}", rel_file, short))
+                .or_else(|| {
+                    state
+                        .verified_targets
+                        .get(&format!("{}::{}", rel_file, fn_span.name))
+                })
+                .or_else(|| state.verified_targets.get(rel_file))
+                .is_some_and(|g| matches!(g.as_str(), "TITANIUM" | "SILVER"));
+
+            let in_snapshot = snaps.iter().rev().any(|s| {
+                let c = s.symbol_id.strip_prefix("FUNC:").unwrap_or(&s.symbol_id);
+                (c == short || c == fn_span.name)
+                    && matches!(
+                        s.verification_state.as_str(),
+                        "TITANIUM_VERIFIED" | "SILVER_VERIFIED"
+                    )
+                    && s.ast_sha256.as_deref() == Some(ast_hash.as_str())
+            });
+
+            let in_test_graph = test_store.bindings.iter().any(|tb| {
+                normalize_rel_path(&tb.source_file) == normalize_rel_path(rel_file)
+                    && crate::skill_graph::symbols_match(&tb.symbol_id, &fn_span.name)
+                    && matches!(tb.proof_grade.as_str(), "TITANIUM" | "SILVER")
+                    && tb.ast_sha256 == ast_hash
+            });
+
+            if !in_session && !in_snapshot && !in_test_graph {
+                missing_verify_cmds.push(format!(
+                    "proven verify-proof --target \"{}\" --test \"{}\" --file \"{}\" --mutation-check --json",
+                    fn_span.function_id, target_test, rel_file
+                ));
+            }
+        }
+    }
+    missing_verify_cmds
+}
+
 pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> HookOutcome {
     let ev_lower = event.trim().to_lowercase();
     let cfg = ProvenConfig::load(repo_path);
 
     match ev_lower.as_str() {
         "pre-tool" | "pretooluse" | "before-read-file" | "beforereadfile" => {
-            let (tool_name, raw_file, proposed, is_full_file) = extract_hook_fields(stdin_payload);
+            let fields = extract_hook_fields(stdin_payload);
+            let tool_name = fields.tool_name;
+            let raw_file = fields.raw_file;
+            let proposed = fields.proposed;
+            let is_full_file = fields.is_full_file;
+            let read_range = fields.read_range;
+            let agent_role = fields.agent_role;
+
             let Some(rel_file) = resolve_hook_rel_path(repo_path, &raw_file) else {
                 return HookOutcome {
                     exit_code: 0,
@@ -424,6 +884,28 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
             let is_read = tool_l.contains("read") || tool_l.contains("view") || ev_lower.contains("read");
             let is_write = tool_l.contains("write") || tool_l.contains("edit");
 
+            let specs_prefix = format!("{}/", normalize_rel_path(&cfg.project.specs_dir).trim_end_matches('/'));
+            let is_spec_doc = rel_file.starts_with(&specs_prefix) && rel_file.ends_with(".spec.md");
+            let is_skill_doc = is_skill_or_rule_file(&rel_file).is_some();
+            let is_test_doc = is_test_file_path(&rel_file)
+                || crate::test_graph::is_registered_test_file(repo_path, &rel_file);
+            let is_non_code_doc = is_non_code_or_doc_path(&rel_file);
+
+            if let Some(ref role) = agent_role
+                && let Some(blocked) = enforce_agent_role_firewall(
+                    role,
+                    &rel_file,
+                    is_read,
+                    is_write,
+                    is_spec_doc,
+                    is_test_doc,
+                    is_skill_doc,
+                    is_non_code_doc,
+                )
+            {
+                return blocked;
+            }
+
             if let Some(skill_id) = is_skill_or_rule_file(&rel_file) {
                 SessionState::push_unique(&mut state.active_read_skills, &skill_id);
                 let _ = state.save(repo_path);
@@ -435,8 +917,7 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
             }
 
             // Always allow editing structured spec docs
-            let specs_prefix = format!("{}/", normalize_rel_path(&cfg.project.specs_dir).trim_end_matches('/'));
-            if rel_file.starts_with(&specs_prefix) && rel_file.ends_with(".spec.md") {
+            if is_spec_doc {
                 return HookOutcome {
                     exit_code: 0,
                     stdout_json: None,
@@ -444,9 +925,7 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
                 };
             }
 
-            if is_test_file_path(&rel_file)
-                || crate::test_graph::is_registered_test_file(repo_path, &rel_file)
-            {
+            if is_test_doc {
                 if is_write
                     && let Some(proposed_full) =
                         extract_proposed_full_test_content(repo_path, &rel_file, stdin_payload)
@@ -496,7 +975,7 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
 
             if is_read || (!is_write && !tool_l.is_empty()) {
                 let bp = generate_blueprint(repo_path, &rel_file, None, "edit", None);
-                let brief = format_blueprint_brief(&bp);
+                let brief = format_read_blueprint_brief(repo_path, &rel_file, &bp, read_range);
                 return HookOutcome {
                     exit_code: 0,
                     stdout_json: Some(json!({
@@ -654,8 +1133,58 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
             }
         }
 
-        "post-tool" | "posttooluse" | "after-file-edit" | "afterfileedit" => {
-            let (_tool_name, raw_file, _proposed, _) = extract_hook_fields(stdin_payload);
+        "post-tool" | "posttooluse" | "after-file-edit" | "afterfileedit"
+        | "after-shell-execution" | "aftershellexecution" => {
+            let fields = extract_hook_fields(stdin_payload);
+            let tool_l = fields.tool_name.to_lowercase();
+            let is_shell_tool = tool_l.contains("bash")
+                || tool_l.contains("shell")
+                || tool_l.contains("command")
+                || tool_l.contains("terminal")
+                || ev_lower.contains("shell");
+
+            if (is_shell_tool || fields.raw_file.trim().is_empty())
+                && let Some(ref cmd_str) = fields.shell_command
+                && is_raw_test_runner_command(cmd_str)
+            {
+                let state = SessionState::load(repo_path);
+                let candidates = gather_modified_source_files(repo_path, &state);
+                if !candidates.is_empty() {
+                    let test_store = crate::test_graph::load_test_graph_store(repo_path);
+                    let missing = collect_unverified_modified_function_cmds(
+                        repo_path,
+                        &state,
+                        &test_store,
+                        &candidates,
+                    );
+                    if !missing.is_empty() {
+                        let msg = format!(
+                            "PROVEN TEST GOVERNANCE NUDGE: Raw test command (`{}`) ran while {} modified function(s) still lack TITANIUM AST mutation proof. Seal them before finishing:\n- {}",
+                            cmd_str.trim(),
+                            missing.len(),
+                            missing.join("\n- ")
+                        );
+                        return HookOutcome {
+                            exit_code: 0,
+                            stdout_json: Some(json!({
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PostToolUse",
+                                    "additionalContext": msg,
+                                    "required_verifications": missing,
+                                }
+                            })),
+                            stderr_msg: None,
+                        };
+                    }
+                }
+                return HookOutcome {
+                    exit_code: 0,
+                    stdout_json: None,
+                    stderr_msg: None,
+                };
+            }
+
+            let raw_file = fields.raw_file;
             let Some(rel_file) = resolve_hook_rel_path(repo_path, &raw_file) else {
                 return HookOutcome {
                     exit_code: 0,
@@ -757,6 +1286,10 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
 
             let mut state = SessionState::load(repo_path);
             SessionState::push_unique(&mut state.modified_files, &rel_file);
+            let target_prefix = format!("{}::", rel_file);
+            state
+                .verified_targets
+                .retain(|k, _| k != &rel_file && !k.starts_with(&target_prefix));
             let old_hashes = state
                 .pre_edit_fn_hashes
                 .remove(&rel_file)
@@ -886,76 +1419,12 @@ pub fn run_hook_event(repo_path: &Path, event: &str, stdin_payload: &str) -> Hoo
             }
 
             if cfg.gate.enforce_on_stop && matches!(report.risk_tier.as_str(), "MEDIUM" | "HIGH") {
-                let mut missing_verify_cmds = Vec::new();
-                for rel_file in &candidates {
-                    let abs = repo_path.join(rel_file);
-                    let Some(content) = read_bounded_source_file(&abs) else {
-                        continue;
-                    };
-                    let f_risk = assess_file_risk_tier(repo_path, rel_file, Some(&content), 0);
-                    if f_risk == "LOW" {
-                        continue;
-                    }
-                    let ext = abs.extension().and_then(|s| s.to_str()).unwrap_or("py");
-                    let Some(lang) = detect_language_for_ext(ext) else {
-                        continue;
-                    };
-                    let parsed = parse_source_content(&content, rel_file, lang);
-                    let snaps = load_snapshots_for_source(repo_path, rel_file);
-
-                    for fn_span in &parsed.functions {
-                        let short = fn_span.name.split('.').next_back().unwrap_or(&fn_span.name);
-                        if short.starts_with("test_")
-                            || matches!(short, "__init__" | "__repr__" | "new" | "default")
-                        {
-                            continue;
-                        }
-                        let reg_tests = crate::test_graph::get_registered_test_files(
-                            repo_path,
-                            rel_file,
-                            Some(&fn_span.name),
-                        );
-                        let target_test = reg_tests
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| suggest_test_file(rel_file));
-                        let ast_hash = sha256_hex(fn_span.source.as_bytes());
-                        let in_session = state
-                            .verified_targets
-                            .get(&format!("{}::{}", rel_file, short))
-                            .or_else(|| {
-                                state
-                                    .verified_targets
-                                    .get(&format!("{}::{}", rel_file, fn_span.name))
-                            })
-                            .or_else(|| state.verified_targets.get(rel_file))
-                            .is_some_and(|g| matches!(g.as_str(), "TITANIUM" | "SILVER"));
-
-                        let in_snapshot = snaps.iter().rev().any(|s| {
-                            let c = s.symbol_id.strip_prefix("FUNC:").unwrap_or(&s.symbol_id);
-                            (c == short || c == fn_span.name)
-                                && matches!(
-                                    s.verification_state.as_str(),
-                                    "TITANIUM_VERIFIED" | "SILVER_VERIFIED"
-                                )
-                                && s.ast_sha256.as_deref() == Some(ast_hash.as_str())
-                        });
-
-                        let in_test_graph = test_store.bindings.iter().any(|tb| {
-                            normalize_rel_path(&tb.source_file) == normalize_rel_path(rel_file)
-                                && crate::skill_graph::symbols_match(&tb.symbol_id, &fn_span.name)
-                                && matches!(tb.proof_grade.as_str(), "TITANIUM" | "SILVER")
-                                && tb.ast_sha256 == ast_hash
-                        });
-
-                        if !in_session && !in_snapshot && !in_test_graph {
-                            missing_verify_cmds.push(format!(
-                                "proven verify-proof --target \"{}\" --test \"{}\" --file \"{}\" --mutation-check --json",
-                                fn_span.function_id, target_test, rel_file
-                            ));
-                        }
-                    }
-                }
+                let missing_verify_cmds = collect_unverified_modified_function_cmds(
+                    repo_path,
+                    &state,
+                    &test_store,
+                    &candidates,
+                );
 
                 if !missing_verify_cmds.is_empty() {
                     let msg = format!(
@@ -996,10 +1465,20 @@ fn ensure_hook_array(hooks_obj: &mut serde_json::Map<String, Value>, key: &str, 
         .entry(key.to_string())
         .or_insert_with(|| Value::Array(Vec::new()));
     if let Some(list) = arr.as_array_mut() {
-        let already = list
-            .iter()
-            .any(|v| v.to_string().contains("proven hook run"));
-        if !already {
+        let mut updated = false;
+        for existing in list.iter_mut() {
+            if existing.to_string().contains("proven hook run") {
+                if let (Some(ex_obj), Some(new_matcher)) =
+                    (existing.as_object_mut(), entry.get("matcher").and_then(|v| v.as_str()))
+                    && ex_obj.get("matcher").and_then(|v| v.as_str()) == Some("Write|Edit|MultiEdit")
+                {
+                    ex_obj.insert("matcher".to_string(), json!(new_matcher));
+                }
+                updated = true;
+                break;
+            }
+        }
+        if !updated {
             list.push(entry);
         }
     }
@@ -1039,7 +1518,7 @@ pub fn install_hooks(repo_path: &Path, target: &str) -> serde_json::Value {
                     hmap,
                     "PostToolUse",
                     json!({
-                        "matcher": "Write|Edit|MultiEdit",
+                        "matcher": "Write|Edit|MultiEdit|Bash",
                         "hooks": [{ "type": "command", "command": "proven hook run --event post-tool --path ." }]
                     }),
                 );
@@ -1084,6 +1563,11 @@ pub fn install_hooks(repo_path: &Path, target: &str) -> serde_json::Value {
                 ensure_hook_array(
                     hmap,
                     "afterFileEdit",
+                    json!({ "command": "proven hook run --event post-tool --path ." }),
+                );
+                ensure_hook_array(
+                    hmap,
+                    "afterShellExecution",
                     json!({ "command": "proven hook run --event post-tool --path ." }),
                 );
                 ensure_hook_array(

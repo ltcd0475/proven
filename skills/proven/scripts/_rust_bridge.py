@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Proven CLI wrapper bridge -> compiled `proven` binary.
-Locates an existing `proven` binary or downloads/builds it automatically on first run
-(so `npx skills add minhquang0407/proven` works out of the box across platforms).
+Locates an existing `proven` binary (PROVEN_BIN override, bundled, workspace build,
+global ~/.proven/bin or ~/.cargo/bin) or downloads/builds it automatically on first run.
 """
 
 import hashlib
@@ -40,6 +40,17 @@ def _detect_release_asset_name() -> str | None:
         if machine in ("x86_64", "amd64"):
             return "proven-macos-x86_64"
     return None
+
+
+def _cache_global_binary(src_bin: Path, exe_name: str) -> None:
+    try:
+        global_dir = Path.home() / ".proven" / "bin"
+        global_dir.mkdir(parents=True, exist_ok=True)
+        global_bin = global_dir / exe_name
+        if src_bin.resolve() != global_bin.resolve() and not global_bin.is_file():
+            shutil.copy2(src_bin, global_bin)
+    except Exception:
+        pass
 
 
 def _download_prebuilt_binary(dest_bin: Path) -> bool:
@@ -116,6 +127,13 @@ def _cargo_bootstrap_binary(skill_root: Path, dest_bin: Path) -> bool:
 
 def find_proven_binary() -> str:
     exe_name = "proven.exe" if os.name == "nt" else "proven"
+
+    env_override = os.environ.get("PROVEN_BIN", "").strip()
+    if env_override:
+        env_path = Path(env_override)
+        if env_path.is_file():
+            return str(env_path)
+
     script_dir = Path(__file__).resolve().parent
     skill_root = script_dir.parent
     bundled_bin = skill_root / "bin" / exe_name
@@ -126,10 +144,11 @@ def find_proven_binary() -> str:
         # 2. Repo root target/release or target/debug (2 levels above skills/proven)
         skill_root.parent.parent / "target" / "release" / exe_name,
         skill_root.parent.parent / "target" / "debug" / exe_name,
-        # 3. Repo root target/release (3 levels above .agents/skills/proven)
-        skill_root.parent.parent / "target" / "release" / exe_name,
-        skill_root.parent.parent / "target" / "debug" / exe_name,
-        # 4. User's ~/.cargo/bin/proven(.exe)
+        # 3. Repo root target/release or target/debug (3 levels above .agents/skills/proven)
+        skill_root.parent.parent.parent / "target" / "release" / exe_name,
+        skill_root.parent.parent.parent / "target" / "debug" / exe_name,
+        # 4. Global Proven & Cargo binary caches (~/.proven/bin and ~/.cargo/bin)
+        Path.home() / ".proven" / "bin" / exe_name,
         Path.home() / ".cargo" / "bin" / exe_name,
     ]
     for candidate in candidates:
@@ -142,14 +161,16 @@ def find_proven_binary() -> str:
 
     # 5. Auto-bootstrap when installed standalone (e.g. via `npx skills add minhquang0407/proven`)
     if _download_prebuilt_binary(bundled_bin):
+        _cache_global_binary(bundled_bin, exe_name)
         return str(bundled_bin)
 
     if _cargo_bootstrap_binary(skill_root, bundled_bin):
+        _cache_global_binary(bundled_bin, exe_name)
         return str(bundled_bin)
 
     raise FileNotFoundError(
-        f"CLI binary '{exe_name}' not found. Install it via "
-        f"`cargo install --git https://github.com/{GITHUB_REPO}` or download a release binary."
+        f"CLI binary '{exe_name}' not found. Set PROVEN_BIN, install via "
+        f"`cargo install --git https://github.com/{GITHUB_REPO}`, or place '{exe_name}' in ~/.proven/bin/."
     )
 
 
