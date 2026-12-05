@@ -168,9 +168,10 @@ fn is_valid_operator_candidate(
     if matches!(
         orig_op,
         " * " | " / " | " // " | " *= " | " /= " | " //= "
-    ) && (is_numeric_literal_token(rhs_trim, '0') || is_numeric_literal_token(rhs_trim, '1'))
-    {
-        return false;
+    ) {
+        if is_numeric_literal_token(rhs_trim, '0') || is_numeric_literal_token(rhs_trim, '1') {
+            return false;
+        }
     }
 
     true
