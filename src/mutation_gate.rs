@@ -132,49 +132,32 @@ fn is_valid_operator_candidate(
     orig_op: &str,
     pos: usize,
 ) -> bool {
-    if orig_op == " = true" && masked[..pos].trim_end().ends_with(']') {
-        return false;
-    }
-    if !is_brace
-        && orig_op == " in "
-        && (find_operator_match_from(masked, "for", 0).is_some()
-            || !is_valid_binary_lhs(&masked[..pos]))
-    {
-        return false;
-    }
-    if matches!(orig_op, " && " | " || " | " and " | " or ") && !is_valid_binary_lhs(&masked[..pos])
-    {
-        return false;
-    }
-    if matches!(orig_op, " << " | " >> ") && !is_value_shift_context(raw_line, masked, pos) {
-        return false;
-    }
-
+    let lhs = &masked[..pos];
     let rhs_trim = masked[pos + orig_op.len()..].trim_start();
-    if matches!(
-        orig_op,
-        " + " | " - " | " += " | " -= " | " << " | " >> " | " <<= " | " >>= "
-    ) {
-        if is_numeric_literal_token(rhs_trim, '0') {
-            return false;
-        }
-        // Filter 64-bit shift modulo-64 equivalent mutants: 1L << (x - 64) == 1L << (x + 64)
-        if masked[..pos].contains("1L <<")
-            && (rhs_trim.starts_with("64") || rhs_trim.starts_with("LONG_BITS"))
-        {
-            return false;
-        }
-    }
-    if matches!(
-        orig_op,
-        " * " | " / " | " // " | " *= " | " /= " | " //= "
-    ) {
-        if is_numeric_literal_token(rhs_trim, '0') || is_numeric_literal_token(rhs_trim, '1') {
-            return false;
-        }
-    }
 
-    true
+    let is_invalid = match orig_op {
+        " = true" => lhs.trim_end().ends_with(']'),
+        " in " => {
+            !is_brace
+                && (find_operator_match_from(masked, "for", 0).is_some()
+                    || !is_valid_binary_lhs(lhs))
+        }
+        " && " | " || " | " and " | " or " => !is_valid_binary_lhs(lhs),
+        " + " | " - " | " += " | " -= " | " << " | " >> " | " <<= " | " >>= " => {
+            (matches!(orig_op, " << " | " >> ")
+                && !is_value_shift_context(raw_line, masked, pos))
+                || is_numeric_literal_token(rhs_trim, '0')
+                // Filter 64-bit shift modulo-64 equivalent mutants: 1L << (x - 64) == 1L << (x + 64)
+                || (lhs.contains("1L <<")
+                    && (rhs_trim.starts_with("64") || rhs_trim.starts_with("LONG_BITS")))
+        }
+        " * " | " / " | " // " | " *= " | " /= " | " //= " => {
+            is_numeric_literal_token(rhs_trim, '0') || is_numeric_literal_token(rhs_trim, '1')
+        }
+        _ => false,
+    };
+
+    !is_invalid
 }
 
 fn select_evenly<T>(items: Vec<T>, k: usize) -> Vec<T> {
