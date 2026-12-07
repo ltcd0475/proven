@@ -540,6 +540,240 @@ fn build_entry_trap_source(
     Some((out, grammar_tag))
 }
 
+fn is_python_stdlib_top_module(name: &str) -> bool {
+    const PY_STDLIB_TOP_MODULES: &[&str] = &[
+        "_pytest",
+        "_thread",
+        "abc",
+        "argparse",
+        "array",
+        "ast",
+        "asyncio",
+        "atexit",
+        "base64",
+        "bdb",
+        "binascii",
+        "bisect",
+        "builtins",
+        "bz2",
+        "calendar",
+        "cmath",
+        "cmd",
+        "code",
+        "codecs",
+        "codeop",
+        "collections",
+        "colorsys",
+        "compileall",
+        "concurrent",
+        "configparser",
+        "contextlib",
+        "contextvars",
+        "copy",
+        "copyreg",
+        "cProfile",
+        "csv",
+        "ctypes",
+        "curses",
+        "dataclasses",
+        "datetime",
+        "dbm",
+        "decimal",
+        "difflib",
+        "dis",
+        "doctest",
+        "email",
+        "encodings",
+        "enum",
+        "errno",
+        "faulthandler",
+        "fcntl",
+        "filecmp",
+        "fileinput",
+        "fnmatch",
+        "fractions",
+        "ftplib",
+        "functools",
+        "gc",
+        "getopt",
+        "getpass",
+        "gettext",
+        "glob",
+        "graphlib",
+        "grp",
+        "gzip",
+        "hashlib",
+        "heapq",
+        "hmac",
+        "html",
+        "http",
+        "idlelib",
+        "imaplib",
+        "importlib",
+        "inspect",
+        "io",
+        "ipaddress",
+        "itertools",
+        "json",
+        "keyword",
+        "linecache",
+        "locale",
+        "logging",
+        "lzma",
+        "mailbox",
+        "marshal",
+        "math",
+        "mimetypes",
+        "mmap",
+        "modulefinder",
+        "msvcrt",
+        "multiprocessing",
+        "netrc",
+        "numbers",
+        "opcode",
+        "operator",
+        "optparse",
+        "os",
+        "pathlib",
+        "pdb",
+        "pickle",
+        "pickletools",
+        "pkgutil",
+        "platform",
+        "plistlib",
+        "pluggy",
+        "poplib",
+        "posix",
+        "posixpath",
+        "pprint",
+        "profile",
+        "pstats",
+        "pty",
+        "pwd",
+        "py",
+        "py_compile",
+        "pyclbr",
+        "pydoc",
+        "pytest",
+        "queue",
+        "quopri",
+        "random",
+        "re",
+        "readline",
+        "reprlib",
+        "resource",
+        "rlcompleter",
+        "runpy",
+        "sched",
+        "secrets",
+        "select",
+        "selectors",
+        "shelve",
+        "shlex",
+        "shutil",
+        "signal",
+        "site",
+        "smtplib",
+        "socket",
+        "socketserver",
+        "sqlite3",
+        "ssl",
+        "stat",
+        "statistics",
+        "string",
+        "stringprep",
+        "struct",
+        "subprocess",
+        "symtable",
+        "sys",
+        "sysconfig",
+        "syslog",
+        "tabnanny",
+        "tarfile",
+        "tempfile",
+        "termios",
+        "test",
+        "textwrap",
+        "threading",
+        "time",
+        "timeit",
+        "tkinter",
+        "token",
+        "tokenize",
+        "tomllib",
+        "trace",
+        "traceback",
+        "tracemalloc",
+        "tty",
+        "turtle",
+        "types",
+        "typing",
+        "unicodedata",
+        "unittest",
+        "urllib",
+        "uuid",
+        "venv",
+        "warnings",
+        "wave",
+        "weakref",
+        "webbrowser",
+        "winreg",
+        "winsound",
+        "wsgiref",
+        "xml",
+        "xmlrpc",
+        "zipapp",
+        "zipfile",
+        "zipimport",
+        "zlib",
+        "zoneinfo",
+    ];
+    PY_STDLIB_TOP_MODULES.contains(&name)
+}
+
+fn src_dir_shadows_python_stdlib(src_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_file() {
+            let is_py_mod = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| matches!(ext, "py" | "pyc" | "pyo" | "pyd" | "so"));
+            if is_py_mod
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            {
+                let mod_name = stem.split('.').next().unwrap_or(stem);
+                if is_python_stdlib_top_module(mod_name) {
+                    return true;
+                }
+            }
+        } else if p.is_dir()
+            && let Some(dir_name) = p.file_name().and_then(|s| s.to_str())
+            && is_python_stdlib_top_module(dir_name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_safe_pythonpath(run_root: &Path, preserve_existing: bool) -> std::ffi::OsString {
+    let mut py_paths = vec![run_root.to_path_buf()];
+    let src_dir = run_root.join("src");
+    if src_dir.is_dir() && !src_dir_shadows_python_stdlib(&src_dir) {
+        py_paths.push(src_dir);
+    }
+    if preserve_existing
+        && let Some(existing) = std::env::var_os("PYTHONPATH")
+    {
+        py_paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(&py_paths).unwrap_or_else(|_| run_root.as_os_str().to_os_string())
+}
+
 fn is_probe_syntax_or_compile_error(lang: &str, output: &str) -> bool {
     if output.contains("__PROVEN_PROBE__") {
         return false;
@@ -2874,17 +3108,7 @@ impl MicroMutationGate {
                 let mut cmd = build_resolved_command(prog, &final_args);
                 cmd.current_dir(run_root);
                 if lang_key == "python" {
-                    let mut py_paths = vec![run_root.to_path_buf()];
-                    let src_dir = run_root.join("src");
-                    if src_dir.is_dir() && !src_dir.join("token.py").exists() {
-                        py_paths.push(src_dir);
-                    }
-                    if let Some(existing) = std::env::var_os("PYTHONPATH") {
-                        py_paths.extend(std::env::split_paths(&existing));
-                    }
-                    if let Ok(joined) = std::env::join_paths(&py_paths) {
-                        cmd.env("PYTHONPATH", joined);
-                    }
+                    cmd.env("PYTHONPATH", build_safe_pythonpath(run_root, true));
                     cmd.env("PYTHONDONTWRITEBYTECODE", "1");
                 }
                 return run_cmd_bounded(&mut cmd, timeout_for(runners_cfg.min_timeout_ms));
@@ -3382,13 +3606,7 @@ impl MicroMutationGate {
             }
             _ => {
                 let py_bin = resolve_python_bin(run_root);
-                let mut py_paths = vec![run_root.to_path_buf()];
-                let src_dir = run_root.join("src");
-                if src_dir.is_dir() && !src_dir.join("token.py").exists() {
-                    py_paths.push(src_dir);
-                }
-                let py_path_env = std::env::join_paths(&py_paths)
-                    .unwrap_or_else(|_| run_root.as_os_str().to_os_string());
+                let py_path_env = build_safe_pythonpath(run_root, false);
 
                 let mut args: Vec<String> = vec![
                     "-B".to_string(),
@@ -3538,5 +3756,14 @@ mod tests {
             "def test_empty():\n    x = 1\n",
             "tests/test_empty.py"
         ));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clean_src = tmp.path().join("src");
+        fs::create_dir_all(&clean_src).expect("mkdir src");
+        fs::write(clean_src.join("rebate.py"), "x = 1\n").expect("write rebate.py");
+        assert!(!src_dir_shadows_python_stdlib(&clean_src));
+
+        fs::write(clean_src.join("math.py"), "x = 2\n").expect("write math.py");
+        assert!(src_dir_shadows_python_stdlib(&clean_src));
     }
 }

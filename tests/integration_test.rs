@@ -7190,12 +7190,18 @@ fn test_p0_4_proven_state_dir_isolation_per_seat_and_locking() {
             "--file",
             "src/math.py",
             "--mutation-check",
+            "--strict",
             "--path",
         ])
         .arg(&repo)
         .output()
         .unwrap();
-    assert!(vp.status.success(), "{}", String::from_utf8_lossy(&vp.stderr));
+    assert!(
+        vp.status.success(),
+        "verify-proof failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&vp.stdout),
+        String::from_utf8_lossy(&vp.stderr)
+    );
 
     // Deliverable repo MUST NOT contain `.proven/` or `docs/specs/`
     assert!(
