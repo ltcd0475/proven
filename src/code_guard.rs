@@ -952,6 +952,14 @@ pub fn check_code_files(repo_path: &Path, files: &[String]) -> CodeCheckReport {
             {
                 has_spec_authority = true;
                 let mut text_parts = fc.constants.clone();
+                if !fc.returns.is_empty() {
+                    text_parts.push(fc.returns.clone());
+                }
+                if !fc.raises.is_empty() {
+                    text_parts.push(fc.raises.clone());
+                }
+                text_parts.extend(fc.guards.iter().cloned());
+                text_parts.extend(fc.canonical_cases.iter().cloned());
                 if let Some(ref sm) = structured_mod
                     && !sm.header.module_invariants.is_empty()
                 {
@@ -1072,7 +1080,7 @@ pub fn check_code_files(repo_path: &Path, files: &[String]) -> CodeCheckReport {
     let has_errors = violations.iter().any(|v| v.severity == "error")
         || !unverified_business_rules.is_empty();
 
-    CodeCheckReport {
+    let report = CodeCheckReport {
         status: if has_errors {
             "violations_found".to_string()
         } else {
@@ -1083,5 +1091,116 @@ pub fn check_code_files(repo_path: &Path, files: &[String]) -> CodeCheckReport {
         checked_files,
         violations,
         unverified_business_rules,
+    };
+
+    if !report.passed {
+        let error_violations: Vec<&CodeViolation> = report
+            .violations
+            .iter()
+            .filter(|v| v.severity == "error")
+            .collect();
+        let first_err = error_violations.first();
+        let first_file = first_err
+            .map(|v| v.file.as_str())
+            .or_else(|| report.checked_files.first().map(String::as_str));
+        let first_sym = first_err.and_then(|v| v.symbol.as_deref());
+        let rule_ids: Vec<&str> = error_violations
+            .iter()
+            .map(|v| v.rule_id.as_str())
+            .collect();
+        let err_count = error_violations
+            .len()
+            .max(report.unverified_business_rules.len());
+        let first_msg = first_err
+            .map(|v| v.message.as_str())
+            .or_else(|| report.unverified_business_rules.first().map(String::as_str))
+            .unwrap_or("code check failed");
+        let detail = format!(
+            "CodeGuard caught {} error violation(s) across {} checked file(s): {}",
+            err_count,
+            report.checked_files.len(),
+            first_msg
+        );
+        crate::audit::record_audit_event(
+            repo_path,
+            "CODE_GUARD_CATCH",
+            first_file,
+            first_sym,
+            detail,
+            Some(serde_json::json!({
+                "risk_tier": report.risk_tier,
+                "error_count": error_violations.len(),
+                "rule_ids": rule_ids,
+                "checked_files": report.checked_files,
+            })),
+        );
+    }
+
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_spec_returns_raises_guards_cases_and_audit_catch() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::create_dir_all(repo.join("docs/specs/src")).expect("mkdir specs");
+
+        fs::write(
+            repo.join("docs/specs/src/billing.py.spec.md"),
+            r#"# Module Spec: `src/billing.py`
+- **Domain**: Billing
+
+## FUNC:compute_fee
+- **Signature**: `def compute_fee(amount: int) -> int`
+- **Intent**: Compute fee with cap
+- **Inputs**:
+  - `amount: int` — order amount
+- **Output & Errors**:
+  - **Returns**: `int` fee capped at 500
+  - **Raises**: `ValueError` if amount > 10000
+- **Guards**: amount <= 10000
+- **Constants**: none
+- **Side Effects & Invariants**: pure
+- **Canonical Cases**:
+  - `(100) -> 25`
+"#,
+        )
+        .expect("write spec");
+
+        fs::write(
+            repo.join("src/billing.py"),
+            r#"def compute_fee(amount: int) -> int:
+    if amount > 10000:
+        raise ValueError("too high")
+    return min(500, 25)
+"#,
+        )
+        .expect("write billing");
+
+        let ok_report = check_code_files(repo, &["src/billing.py".to_string()]);
+        assert!(ok_report.passed, "expected pass, got {:?}", ok_report.violations);
+
+        // Now add an unverified magic number 777 so CodeGuard fails and logs CODE_GUARD_CATCH
+        fs::write(
+            repo.join("src/billing.py"),
+            r#"def compute_fee(amount: int) -> int:
+    if amount > 10000:
+        raise ValueError("too high")
+    return 777
+"#,
+        )
+        .expect("write bad billing");
+
+        let fail_report = check_code_files(repo, &["src/billing.py".to_string()]);
+        assert!(!fail_report.passed);
+        let events = crate::audit::read_audit_events(repo, Some("CODE_GUARD_CATCH"), None, None);
+        assert_eq!(events.len(), 1, "expected 1 CODE_GUARD_CATCH event: {:?}", events);
     }
 }

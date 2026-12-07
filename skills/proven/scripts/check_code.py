@@ -12,6 +12,7 @@ def main() -> int:
     )
     parser.add_argument("--files", nargs="+", default=None)
     parser.add_argument("--path", "--repo", dest="path", default=".")
+    parser.add_argument("--strict", "--fail-on-error", dest="strict", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--schema", action="store_true")
     args = parser.parse_args()
@@ -22,7 +23,7 @@ def main() -> int:
                 {
                     "tool": "check_code",
                     "engine": "proven",
-                    "args": ["--files", "--path", "--json"],
+                    "args": ["--files", "--path", "--strict", "--fail-on-error", "--json"],
                 },
                 indent=2,
             )
@@ -33,6 +34,8 @@ def main() -> int:
         parser.error("--files is required unless --schema is specified")
 
     cmd = ["check-code", "--files", *args.files, "--path", args.path]
+    if args.strict:
+        cmd.append("--strict")
     if args.json:
         cmd.append("--json")
     return run_proven(cmd)

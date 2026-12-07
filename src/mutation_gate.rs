@@ -6,13 +6,16 @@ use crate::ast_graph::{
     sanitize_repo_relative_path, scan_python_signature_colon, strip_python_string_prefix,
     update_triple_quote_state,
 };
-use crate::config::{ProvenConfig, RunnersConfig, ensure_proven_gitignore};
+use crate::config::{
+    ProvenConfig, RunnersConfig, ensure_proven_gitignore, normalized_ast_sha256, proven_dot_dir,
+};
 use crate::memory_cls::GraphMemoryManager;
 use crate::models::{
-    MutantEvalDetail, MutantSpec, MutationGateResult, VerifyProofResult,
+    FunctionSpan, MutantEvalDetail, MutantSpec, MutationGateResult, VerifyProofResult,
 };
 use rayon::prelude::*;
 use regex::Regex;
+use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -313,6 +316,269 @@ pub fn sanitize_pytest_extra_args(extra_args: Option<&str>) -> Vec<String> {
     safe
 }
 
+fn test_content_has_assertions(test_content: &str, rel_test_file: &str) -> bool {
+    let extracted = crate::test_graph::extract_verified_test_functions(test_content, rel_test_file);
+    if extracted.is_empty() {
+        crate::test_graph::body_contains_assertions(test_content)
+    } else {
+        extracted.iter().any(|f| f.has_assertions)
+    }
+}
+
+fn find_fn_ast_node<'a>(
+    node: tree_sitter::Node<'a>,
+    target_start_1based: usize,
+    target_end_1based: usize,
+    best: &mut Option<(u8, usize, tree_sitter::Node<'a>)>,
+) {
+    let kind = node.kind();
+    let is_fn_kind = matches!(
+        kind,
+        "function_definition"
+            | "function_item"
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "method_declaration"
+            | "method_definition"
+            | "constructor_declaration"
+            | "local_function_statement"
+            | "arrow_function"
+            | "function_expression"
+    );
+    if is_fn_kind && node.child_by_field_name("body").is_some() {
+        let s = node.start_position().row + 1;
+        let e = node.end_position().row + 1;
+        let span_len = e.saturating_sub(s);
+        let rank = if s == target_start_1based && e == target_end_1based {
+            Some(0u8)
+        } else if s == target_start_1based {
+            Some(1u8)
+        } else if s <= target_start_1based && e >= target_start_1based {
+            Some(2u8)
+        } else {
+            None
+        };
+        if let Some(r) = rank {
+            let replace = match best {
+                None => true,
+                Some((br, b_len, _)) => r < *br || (r == *br && span_len < *b_len),
+            };
+            if replace {
+                *best = Some((r, span_len, node));
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        find_fn_ast_node(child, target_start_1based, target_end_1based, best);
+    }
+}
+
+fn line_indent_at_byte(src: &str, byte_idx: usize) -> &str {
+    let clamped = byte_idx.min(src.len());
+    let line_start = src[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_tail = &src[line_start..];
+    let ws_len = line_tail
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    &line_tail[..ws_len]
+}
+
+fn is_python_docstring_stmt(node: tree_sitter::Node<'_>, src: &str) -> bool {
+    if node.kind() != "expression_statement" {
+        return false;
+    }
+    if let Some(child) = node.named_child(0)
+        && child.kind() == "string"
+    {
+        return true;
+    }
+    let txt = src
+        .get(node.start_byte()..node.end_byte())
+        .unwrap_or("")
+        .trim_start();
+    txt.starts_with("\"\"\"") || txt.starts_with("'''") || txt.starts_with('"') || txt.starts_with('\'')
+}
+
+fn build_entry_trap_source(
+    src_content: &str,
+    rel_path: &str,
+    lang: &str,
+    fn_span: &FunctionSpan,
+) -> Option<(String, &'static str)> {
+    let (ts_lang, grammar_tag) = crate::ts_parser::select_ts_language(rel_path, lang)?;
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&ts_lang).ok()?;
+    let tree = parser.parse(src_content, None)?;
+
+    let mut best = None;
+    find_fn_ast_node(tree.root_node(), fn_span.start, fn_span.end, &mut best);
+    let (_, _, fn_node) = best?;
+    let body = fn_node.child_by_field_name("body")?;
+
+    let mut out = src_content.to_string();
+    if grammar_tag == "python" {
+        if body.start_position().row == fn_node.start_position().row {
+            let def_indent = line_indent_at_byte(src_content, fn_node.start_byte());
+            let body_s = body.start_byte().min(src_content.len());
+            let body_e = body.end_byte().min(src_content.len());
+            let orig_body = src_content.get(body_s..body_e)?.trim_start();
+            let replacement = format!(
+                "\n{}    raise RuntimeError(\"__PROVEN_PROBE__\")\n{}    {}",
+                def_indent, def_indent, orig_body
+            );
+            out.replace_range(body_s..body_e, &replacement);
+            return Some((out, grammar_tag));
+        }
+
+        let mut cursor = body.walk();
+        let named: Vec<tree_sitter::Node<'_>> = body.named_children(&mut cursor).collect();
+        let mut first_non_doc = None;
+        let mut last_doc = None;
+        for child in named {
+            if first_non_doc.is_none() && is_python_docstring_stmt(child, src_content) {
+                last_doc = Some(child);
+                continue;
+            }
+            if first_non_doc.is_none() {
+                first_non_doc = Some(child);
+                break;
+            }
+        }
+
+        if let Some(stmt) = first_non_doc {
+            let ins_byte = stmt.start_byte().min(src_content.len());
+            let line_start = src_content[..ins_byte]
+                .rfind('\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let prefix_on_line = &src_content[line_start..ins_byte];
+            if prefix_on_line.bytes().all(|b| b == b' ' || b == b'\t') {
+                let insertion = format!(
+                    "raise RuntimeError(\"__PROVEN_PROBE__\")\n{}",
+                    prefix_on_line
+                );
+                out.insert_str(ins_byte, &insertion);
+            } else {
+                let def_indent = line_indent_at_byte(src_content, fn_node.start_byte());
+                let body_indent = format!("{}    ", def_indent);
+                let insertion = format!(
+                    "\n{}raise RuntimeError(\"__PROVEN_PROBE__\")\n{}",
+                    body_indent, body_indent
+                );
+                out.insert_str(ins_byte, &insertion);
+            }
+            return Some((out, grammar_tag));
+        } else if let Some(doc) = last_doc {
+            let doc_end = doc.end_byte().min(src_content.len());
+            let indent = line_indent_at_byte(src_content, doc.start_byte());
+            out.insert_str(
+                doc_end,
+                &format!("\n{}raise RuntimeError(\"__PROVEN_PROBE__\")", indent),
+            );
+            return Some((out, grammar_tag));
+        } else {
+            let def_indent = line_indent_at_byte(src_content, fn_node.start_byte());
+            let body_end = body.end_byte().min(src_content.len());
+            out.insert_str(
+                body_end,
+                &format!("\n{}    raise RuntimeError(\"__PROVEN_PROBE__\")", def_indent),
+            );
+            return Some((out, grammar_tag));
+        }
+    }
+
+    if matches!(grammar_tag, "javascript" | "typescript" | "tsx")
+        && body.kind() != "statement_block"
+    {
+        let bs = body.start_byte().min(src_content.len());
+        let be = body.end_byte().min(src_content.len());
+        out.replace_range(bs..be, "{ throw new Error(\"__PROVEN_PROBE__\"); }");
+        return Some((out, grammar_tag));
+    }
+
+    let body_text = src_content.get(body.start_byte()..body.end_byte())?;
+    if !body_text.starts_with('{') {
+        return None;
+    }
+
+    let mut ins_byte = (body.start_byte() + 1).min(src_content.len());
+    if grammar_tag == "java" && fn_node.kind() == "constructor_declaration" {
+        let mut cursor = body.walk();
+        if let Some(first_child) = body.named_children(&mut cursor).next()
+            && first_child.kind() == "explicit_constructor_invocation"
+        {
+            ins_byte = first_child.end_byte().min(src_content.len());
+        }
+    }
+
+    let probe_stmt = match grammar_tag {
+        "javascript" | "typescript" | "tsx" => " if (true) { throw new Error(\"__PROVEN_PROBE__\"); }",
+        "rust" => " if true { panic!(\"__PROVEN_PROBE__\"); }",
+        "go" => " if true { panic(\"__PROVEN_PROBE__\") }",
+        "java" => " if (true) { throw new RuntimeException(\"__PROVEN_PROBE__\"); }",
+        "csharp" => " if (true) { throw new System.Exception(\"__PROVEN_PROBE__\"); }",
+        "c" | "cpp" => " if (1) { abort(); }",
+        _ => return None,
+    };
+
+    out.insert_str(ins_byte, probe_stmt);
+
+    if grammar_tag == "c"
+        && !src_content.contains("<stdlib.h>")
+        && !src_content.contains("<cstdlib>")
+    {
+        out.insert_str(0, "#include <stdlib.h>\n");
+    } else if grammar_tag == "cpp"
+        && !src_content.contains("<cstdlib>")
+        && !src_content.contains("<stdlib.h>")
+    {
+        out.insert_str(0, "#include <cstdlib>\n");
+    }
+
+    Some((out, grammar_tag))
+}
+
+fn is_probe_syntax_or_compile_error(lang: &str, output: &str) -> bool {
+    if output.contains("__PROVEN_PROBE__") {
+        return false;
+    }
+    let lower = output.to_ascii_lowercase();
+    match lang {
+        "python" => {
+            output.contains("SyntaxError:")
+                || output.contains("IndentationError:")
+                || output.contains("TabError:")
+        }
+        "javascript" | "typescript" | "tsx" => {
+            output.contains("SyntaxError:")
+                || output.contains("TSError:")
+                || output.contains("error TS")
+                || lower.contains("transform failed")
+        }
+        "rust" => output.contains("error[E") || lower.contains("could not compile"),
+        "go" => {
+            lower.contains("[build failed]")
+                || (lower.contains(".go:") && lower.contains("syntax error:"))
+        }
+        "java" => {
+            lower.contains("compilation error")
+                || (output.contains(".java:") && output.contains(": error:"))
+        }
+        "csharp" => {
+            output.contains("error CS") || lower.contains("compilation errors occurred")
+        }
+        "c" | "cpp" => {
+            lower.contains("fatal error:")
+                || lower.contains("error: expected")
+                || lower.contains("use of undeclared")
+                || lower.contains("[build failed]")
+        }
+        _ => false,
+    }
+}
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs::OpenOptions;
@@ -352,23 +618,42 @@ impl MutationSandbox {
         fs::create_dir_all(&sandbox_dir)
             .map_err(|e| format!("Failed to create mutation sandbox: {}", e))?;
 
-        let skip_dirs = [
+        let always_skip_dirs = [
             ".git",
+            ".hg",
+            ".svn",
             "target",
             ".proven",
+            ".softgnn",
             "node_modules",
+            "bower_components",
             ".venv",
-            "venv",
-            "env",
-            "vendor",
             "__pycache__",
             ".pytest_cache",
             ".mypy_cache",
             ".ruff_cache",
+            ".tox",
+            ".nox",
             ".cargo",
             "mut_target",
-            "dist",
             ".next",
+            ".nuxt",
+            ".svelte-kit",
+            ".idea",
+            ".vscode",
+            "site-packages",
+            "htmlcov",
+        ];
+        let root_only_skip_dirs = [
+            "env",
+            "venv",
+            "build",
+            "dist",
+            "out",
+            "vendor",
+            "third_party",
+            "data_output",
+            "coverage",
         ];
 
         let walker = WalkDir::new(repo_path)
@@ -381,7 +666,18 @@ impl MutationSandbox {
                 }
                 if e.file_type().is_dir() {
                     let name = e.file_name().to_string_lossy();
-                    return !skip_dirs.iter().any(|s| name.eq_ignore_ascii_case(s));
+                    let lower = name.to_ascii_lowercase();
+                    if always_skip_dirs.iter().any(|s| lower == *s)
+                        || lower.ends_with(".egg-info")
+                        || lower.starts_with("venv_")
+                        || lower.starts_with(".venv")
+                        || lower.starts_with("temp_dirty")
+                    {
+                        return false;
+                    }
+                    if e.depth() == 1 && root_only_skip_dirs.iter().any(|s| lower == *s) {
+                        return false;
+                    }
                 }
                 true
             });
@@ -495,7 +791,7 @@ impl RepoMutationLockGuard {
             Err(poisoned) => Some(poisoned.into_inner()),
         };
 
-        let proven_dir = repo_path.join(".proven");
+        let proven_dir = proven_dot_dir(repo_path);
         let _ = fs::create_dir_all(&proven_dir);
         let lock_path = proven_dir.join(".mutation.lock");
         let start = Instant::now();
@@ -1011,16 +1307,38 @@ impl MicroMutationGate {
             effective_max,
         );
 
+        let raw_tf = test_target.split("::").next().unwrap_or(test_target);
+        let has_assertions = sanitize_repo_relative_path(repo_path, raw_tf)
+            .and_then(|safe_tf| {
+                read_bounded_source_file(&repo_path.join(&safe_tf))
+                    .map(|tc| test_content_has_assertions(&tc, &safe_tf))
+            })
+            .unwrap_or(false);
+
         if specs.is_empty() {
+            if has_assertions {
+                return MutationGateResult {
+                    status: "passed".to_string(),
+                    mutation_gate_status: "passed".to_string(),
+                    mutants_total: 0,
+                    mutants_killed: 0,
+                    mutants_survived: 0,
+                    mutation_score: 1.0,
+                    proof_grade: "TITANIUM".to_string(),
+                    message: "No mutatable AST operators found in target function; test assertions confirmed.".to_string(),
+                    details: Vec::new(),
+                    causal_reflexion: None,
+                };
+            }
             return MutationGateResult {
-                status: "passed".to_string(),
-                mutation_gate_status: "passed".to_string(),
+                status: "error".to_string(),
+                mutation_gate_status: "no_assertions".to_string(),
                 mutants_total: 0,
                 mutants_killed: 0,
                 mutants_survived: 0,
-                mutation_score: 1.0,
-                proof_grade: "TITANIUM".to_string(),
-                message: "No mutatable AST operators found in target function.".to_string(),
+                mutation_score: 0.0,
+                proof_grade: "BRONZE".to_string(),
+                message: "BRONZE: No mutatable AST operators found and test has zero assertions.".to_string(),
                 details: Vec::new(),
                 causal_reflexion: None,
             };
@@ -1147,18 +1465,33 @@ impl MicroMutationGate {
                 Some(test_target),
             );
             causal_reflexion = Some(reflexion);
-            (
-                "weak_assertions".to_string(),
-                "SILVER".to_string(),
-                format!(
-                    "WEAK ASSERTION DETECTED: {}/{} mutant(s) SURVIVED at line {} ({}: `{}`).",
-                    survived,
-                    total,
-                    first_survived.line,
-                    first_survived.mutation,
-                    first_survived.original_code
-                ),
-            )
+            if killed == 0 && infra_timeouts == 0 {
+                (
+                    "weak_assertions".to_string(),
+                    "BRONZE".to_string(),
+                    format!(
+                        "BRONZE (0/{} mutants killed): All {} mutant(s) SURVIVED at line {} ({}: `{}`).",
+                        total,
+                        survived,
+                        first_survived.line,
+                        first_survived.mutation,
+                        first_survived.original_code
+                    ),
+                )
+            } else {
+                (
+                    "weak_assertions".to_string(),
+                    "SILVER".to_string(),
+                    format!(
+                        "WEAK ASSERTION DETECTED: {}/{} mutant(s) SURVIVED at line {} ({}: `{}`).",
+                        survived,
+                        total,
+                        first_survived.line,
+                        first_survived.mutation,
+                        first_survived.original_code
+                    ),
+                )
+            }
         } else if infra_timeouts > 0 {
             (
                 "infra_timeout".to_string(),
@@ -1179,8 +1512,14 @@ impl MicroMutationGate {
             )
         };
 
+        let result_status = if proof_grade == "BRONZE" {
+            "error".to_string()
+        } else {
+            "success".to_string()
+        };
+
         MutationGateResult {
-            status: "success".to_string(),
+            status: result_status,
             mutation_gate_status: gate_status,
             mutants_total: total,
             mutants_killed: killed,
@@ -1260,6 +1599,22 @@ impl MicroMutationGate {
                     output.lines().last().unwrap_or("")
                 )
             };
+            let audit_file = if resolved_source.is_empty() {
+                source_file
+            } else {
+                Some(resolved_source.as_str())
+            };
+            crate::audit::record_audit_event(
+                repo_path,
+                "BASELINE_BUG_CAUGHT",
+                audit_file,
+                Some(target_id),
+                &err_msg,
+                Some(json!({
+                    "test_target": test_target,
+                    "returncode": code,
+                })),
+            );
             return VerifyProofResult {
                 status: "error".to_string(),
                 track: "rust_native".to_string(),
@@ -1338,8 +1693,18 @@ impl MicroMutationGate {
             read_bounded_source_file(&abs_src)
         };
 
+        let ext = abs_src.extension().and_then(|s| s.to_str()).unwrap_or("py");
+        let lang = detect_language_for_ext(ext).unwrap_or("python");
+        let parsed_opt = src_content_opt
+            .as_deref()
+            .map(|sc| parse_source_content(sc, &resolved_source, lang));
+        let matched_fn_owned = parsed_opt
+            .as_ref()
+            .and_then(|p| find_matching_function(&p.functions, target_id).cloned());
+
         let mut target_invoked = is_target_invoked_in_test(&test_content, short_sym);
         let mut transitive_slice_info: Option<(String, usize)> = None;
+        let mut entry_trap_confirmed = false;
         if !target_invoked
             && short_sym.starts_with("__")
             && short_sym.ends_with("__")
@@ -1350,11 +1715,8 @@ impl MicroMutationGate {
         }
         if !target_invoked
             && is_file_target
-            && let Some(ref sc) = src_content_opt
+            && let Some(ref p) = parsed_opt
         {
-            let ext = abs_src.extension().and_then(|s| s.to_str()).unwrap_or("py");
-            let lang = detect_language_for_ext(ext).unwrap_or("python");
-            let p = parse_source_content(sc, &resolved_source, lang);
             target_invoked = p.functions.iter().any(|f| {
                 let s = f.name.split('.').next_back().unwrap_or(&f.name);
                 is_target_invoked_in_test(&test_content, s)
@@ -1372,13 +1734,53 @@ impl MicroMutationGate {
                 after_file,
                 short_sym,
                 &test_content,
-                3,
+                6,
             )
         {
             target_invoked = true;
             transitive_slice_info = Some(found_slice);
         }
+        if !target_invoked
+            && !is_file_target
+            && let (Some(sc), Some(fn_span)) = (src_content_opt.as_deref(), matched_fn_owned.as_ref())
+            && Self::run_runtime_entry_trap_probe(
+                repo_path,
+                &resolved_source,
+                lang,
+                sc,
+                fn_span,
+                test_target,
+                pytest_args,
+                &cfg.runners,
+                baseline_ms,
+            )
+        {
+            target_invoked = true;
+            entry_trap_confirmed = true;
+        }
         if !target_invoked {
+            let none_msg = format!(
+                "Runtime proof FAILED: Test '{}' passed but did NOT invoke target '{}' (directly, within 6 call-graph hops, or via runtime entry-trap probe).",
+                test_target, target_id
+            );
+            crate::audit::record_audit_event(
+                repo_path,
+                "MUTATION_PROOF_RECORDED",
+                if resolved_source.is_empty() {
+                    source_file
+                } else {
+                    Some(resolved_source.as_str())
+                },
+                Some(target_id),
+                &none_msg,
+                Some(json!({
+                    "proof_grade": "NONE",
+                    "mutants_killed": 0,
+                    "mutants_total": 0,
+                    "mutation_score": 0.0,
+                    "test_target": test_target,
+                })),
+            );
             return VerifyProofResult {
                 status: "success".to_string(),
                 track: "rust_native".to_string(),
@@ -1388,10 +1790,7 @@ impl MicroMutationGate {
                 test_target: test_target.to_string(),
                 pytest_passed: true,
                 pytest_returncode: 0,
-                message: format!(
-                    "Runtime proof FAILED: Test '{}' passed but did NOT invoke target '{}' (directly or within 3 call-graph hops).",
-                    test_target, target_id
-                ),
+                message: none_msg,
                 covered_fraction: 0.0,
                 covered_lines: Vec::new(),
                 covered_line_count: 0,
@@ -1400,7 +1799,7 @@ impl MicroMutationGate {
             };
         }
 
-        let Some(src_content) = src_content_opt else {
+        let (Some(src_content), Some(parsed)) = (src_content_opt, parsed_opt) else {
             return VerifyProofResult {
                 status: "error".to_string(),
                 track: "rust_native".to_string(),
@@ -1422,10 +1821,7 @@ impl MicroMutationGate {
             };
         };
 
-        let ext = abs_src.extension().and_then(|s| s.to_str()).unwrap_or("py");
-        let lang = detect_language_for_ext(ext).unwrap_or("python");
-        let parsed = parse_source_content(&src_content, &resolved_source, lang);
-        let matched = find_matching_function(&parsed.functions, target_id);
+        let matched = matched_fn_owned.as_ref();
         let has_class = parsed.classes.iter().any(|c| c == short_sym || c == after_file);
         if (target_id.trim().starts_with("FUNC:") && matched.is_none())
             || (!is_file_target && matched.is_none() && !has_class)
@@ -1457,12 +1853,18 @@ impl MicroMutationGate {
         let covered_lines: Vec<usize> = (start_l..=end_l).collect();
         let fn_len = covered_lines.len().max(1);
 
-        let mut proof_grade = "SILVER".to_string();
+        let has_assertions = test_content_has_assertions(&test_content, &safe_test_rel);
+        let proof_grade;
         let mut mutation_res = None;
         let mut msg = if let Some((via_caller, hop)) = transitive_slice_info {
             format!(
                 "Runtime proof CONFIRMED (transitive {}-hop slice via {}): {} -> {} (100% execution verified).",
                 hop, via_caller, test_target, target_id
+            )
+        } else if entry_trap_confirmed {
+            format!(
+                "Runtime proof CONFIRMED (sandboxed entry-trap probe): {} -> {} (100% execution verified).",
+                test_target, target_id
             )
         } else {
             format!(
@@ -1485,6 +1887,25 @@ impl MicroMutationGate {
             msg.push('\n');
             msg.push_str(&m_res.message);
             mutation_res = Some(m_res);
+        } else {
+            let src_lang_opt = Path::new(&resolved_source)
+                .extension()
+                .and_then(|s| s.to_str())
+                .and_then(detect_language_for_ext);
+            let probe_mutants = Self::collect_mutants_for_target_with_context(
+                &src_content,
+                Some(&resolved_source),
+                src_lang_opt,
+                start_l,
+                end_l,
+                1,
+            );
+            if !probe_mutants.is_empty() || !has_assertions {
+                proof_grade = "BRONZE".to_string();
+                msg.push_str("\nBRONZE: Target has mutatable AST operators or test lacks assertions; re-run with `--mutation-check` to achieve SILVER/TITANIUM.");
+            } else {
+                proof_grade = "SILVER".to_string();
+            }
         }
 
         for note in &runner_notes {
@@ -1494,31 +1915,34 @@ impl MicroMutationGate {
             }
         }
 
-        let proof_status = if proof_grade == "FAILED" || proof_grade == "NONE" {
-            "fail".to_string()
-        } else {
+        let proof_status = if matches!(proof_grade.as_str(), "TITANIUM" | "SILVER") {
             "pass".to_string()
+        } else {
+            "fail".to_string()
         };
 
+        let norm_src = crate::config::normalize_rel_path(&resolved_source);
         if proof_status == "pass" {
             let _ledger_lock = RepoMutationLockGuard::acquire(repo_path);
-            let norm_src = crate::config::normalize_rel_path(&resolved_source);
             let fn_src_slice = matched
                 .map(|f| f.source.as_str())
                 .unwrap_or(src_content.as_str());
+            let norm_ast_sha = normalized_ast_sha256(fn_src_slice, lang);
+            let sealed_grade_val = format!("{}:{}", proof_grade, norm_ast_sha);
+
             let mut state = crate::config::SessionState::load(repo_path);
             state
                 .verified_targets
-                .insert(format!("{}::{}", norm_src, short_sym), proof_grade.clone());
+                .insert(format!("{}::{}", norm_src, short_sym), sealed_grade_val.clone());
             if let Some(m) = matched {
                 state
                     .verified_targets
-                    .insert(format!("{}::{}", norm_src, m.name), proof_grade.clone());
+                    .insert(format!("{}::{}", norm_src, m.name), sealed_grade_val.clone());
             }
             if is_file_target {
                 state
                     .verified_targets
-                    .insert(norm_src.clone(), proof_grade.clone());
+                    .insert(norm_src.clone(), sealed_grade_val);
             }
             state.breaking_approved_targets.retain(|entry| {
                 !crate::test_graph::is_target_breaking_approved(
@@ -1568,6 +1992,26 @@ impl MicroMutationGate {
             }
         }
 
+        let (audit_killed, audit_total, audit_score) = mutation_res
+            .as_ref()
+            .map(|m| (m.mutants_killed, m.mutants_total, m.mutation_score))
+            .unwrap_or((0, 0, 0.0));
+        crate::audit::record_audit_event(
+            repo_path,
+            "MUTATION_PROOF_RECORDED",
+            Some(&norm_src),
+            Some(target_id),
+            msg.lines().next().unwrap_or(&proof_grade),
+            Some(json!({
+                "proof_grade": proof_grade,
+                "proof_status": proof_status,
+                "mutants_killed": audit_killed,
+                "mutants_total": audit_total,
+                "mutation_score": audit_score,
+                "test_target": test_target,
+            })),
+        );
+
         VerifyProofResult {
             status: if proof_status == "pass" {
                 "success".to_string()
@@ -1590,7 +2034,48 @@ impl MicroMutationGate {
         }
     }
 
-    /// Searches file-qualified reverse `calls` / `instantiates` edges up to `max_hops` (`1..=3`)
+    #[allow(clippy::too_many_arguments)]
+    fn run_runtime_entry_trap_probe(
+        repo_path: &Path,
+        resolved_source: &str,
+        lang: &str,
+        src_content: &str,
+        fn_span: &FunctionSpan,
+        test_target: &str,
+        pytest_args: Option<&str>,
+        runners_cfg: &RunnersConfig,
+        baseline_ms: u64,
+    ) -> bool {
+        let Some((probe_source, grammar_tag)) =
+            build_entry_trap_source(src_content, resolved_source, lang, fn_span)
+        else {
+            return false;
+        };
+        let Ok(sandbox) = MutationSandbox::create(repo_path) else {
+            return false;
+        };
+        let probe_file = sandbox.path().join(resolved_source);
+        if let Some(parent) = probe_file.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::write(&probe_file, &probe_source).is_err() {
+            return false;
+        }
+        let probe_timeout_ms = baseline_ms
+            .saturating_mul(runners_cfg.timeout_multiplier)
+            .clamp(runners_cfg.min_timeout_ms, runners_cfg.max_timeout_ms);
+        let (probe_passed, _probe_code, probe_output) = Self::run_test_runner_with_config(
+            sandbox.path(),
+            repo_path,
+            test_target,
+            pytest_args,
+            runners_cfg,
+            Some(probe_timeout_ms),
+        );
+        !probe_passed && !is_probe_syntax_or_compile_error(grammar_tag, &probe_output)
+    }
+
+    /// Searches file-qualified reverse `calls` / `instantiates` edges up to `max_hops` (`1..=6`)
     /// to check whether `test_content` invokes an ancestor caller leading to `target_id`,
     /// preserving distinct nodes when multiple files or classes define the same symbol name.
     #[allow(clippy::too_many_arguments)]
@@ -2888,7 +3373,7 @@ impl MicroMutationGate {
                         c.env("CARGO_TARGET_DIR", existing_target);
                     } else {
                         ensure_proven_gitignore(config_root);
-                        let mut_target = config_root.join(".proven").join("mut_target");
+                        let mut_target = proven_dot_dir(config_root).join("mut_target");
                         let _ = fs::create_dir_all(&mut_target);
                         c.env("CARGO_TARGET_DIR", mut_target);
                     }
@@ -2949,5 +3434,109 @@ impl MicroMutationGate {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_entry_trap_source_across_languages() {
+        let py_src = "def calc(x):\n    \"\"\"Docstring.\"\"\"\n    return x + 1\n";
+        let py_span = FunctionSpan {
+            function_id: "FUNC:calc".to_string(),
+            name: "calc".to_string(),
+            start: 1,
+            end: 3,
+            signature: "def calc(x)".to_string(),
+            docstring: "Docstring.".to_string(),
+            source: py_src.to_string(),
+            language: "python".to_string(),
+            calls: Vec::new(),
+            uses: Vec::new(),
+        };
+        let (trapped_py, tag) =
+            build_entry_trap_source(py_src, "app.py", "python", &py_span).expect("py trap");
+        assert_eq!(tag, "python");
+        assert!(trapped_py.contains("\"\"\"Docstring.\"\"\"\n    raise RuntimeError(\"__PROVEN_PROBE__\")\n    return x + 1"));
+
+        let py_one = "def f(x): return x * 2\n";
+        let py_one_span = FunctionSpan {
+            start: 1,
+            end: 1,
+            source: py_one.to_string(),
+            ..py_span.clone()
+        };
+        let (trapped_one, _) =
+            build_entry_trap_source(py_one, "one.py", "python", &py_one_span).expect("py one trap");
+        assert!(trapped_one.contains("raise RuntimeError(\"__PROVEN_PROBE__\")"));
+        assert!(trapped_one.contains("\n    return x * 2"));
+
+        let ts_arrow = "export const doubleIt = (x: number): number => x * 2;\n";
+        let ts_span = FunctionSpan {
+            function_id: "FUNC:doubleIt".to_string(),
+            name: "doubleIt".to_string(),
+            start: 1,
+            end: 1,
+            signature: "doubleIt(x: number)".to_string(),
+            docstring: String::new(),
+            source: ts_arrow.to_string(),
+            language: "typescript".to_string(),
+            calls: Vec::new(),
+            uses: Vec::new(),
+        };
+        let (trapped_ts, ts_tag) =
+            build_entry_trap_source(ts_arrow, "app.ts", "typescript", &ts_span).expect("ts trap");
+        assert_eq!(ts_tag, "typescript");
+        assert!(trapped_ts.contains("{ throw new Error(\"__PROVEN_PROBE__\"); }"));
+
+        let c_src = "int add(int a, int b) {\n    return a + b;\n}\n";
+        let c_span = FunctionSpan {
+            function_id: "FUNC:add".to_string(),
+            name: "add".to_string(),
+            start: 1,
+            end: 3,
+            signature: "int add(int a, int b)".to_string(),
+            docstring: String::new(),
+            source: c_src.to_string(),
+            language: "cpp".to_string(),
+            calls: Vec::new(),
+            uses: Vec::new(),
+        };
+        let (trapped_c, c_tag) =
+            build_entry_trap_source(c_src, "math.c", "cpp", &c_span).expect("c trap");
+        assert_eq!(c_tag, "c");
+        assert!(trapped_c.starts_with("#include <stdlib.h>\n"));
+        assert!(trapped_c.contains("abort();"));
+    }
+
+    #[test]
+    fn test_probe_error_classification_and_assertion_fallback() {
+        assert!(!is_probe_syntax_or_compile_error(
+            "python",
+            "FAILED test_api.py - AssertionError: assert 500 == 200"
+        ));
+        assert!(is_probe_syntax_or_compile_error(
+            "python",
+            "IndentationError: unexpected indent"
+        ));
+        assert!(!is_probe_syntax_or_compile_error(
+            "typescript",
+            "AssertionError: expected 500 to equal 200"
+        ));
+        assert!(is_probe_syntax_or_compile_error(
+            "typescript",
+            "src/app.ts(3,5): error TS1005: ';' expected."
+        ));
+
+        assert!(test_content_has_assertions(
+            "from app import calc\nassert calc(2) == 4\n",
+            "tests/script_check.py"
+        ));
+        assert!(!test_content_has_assertions(
+            "def test_empty():\n    x = 1\n",
+            "tests/test_empty.py"
+        ));
     }
 }

@@ -17,6 +17,7 @@ def main() -> int:
         choices=["audit", "migrate", "archive"],
         help="Doctor subcommand (default: audit)",
     )
+    parser.add_argument("--container", action="store_true")
     parser.add_argument("--schema", action="store_true")
     args, unknown = parser.parse_known_args()
 
@@ -29,6 +30,7 @@ def main() -> int:
                     "args": [
                         "audit|migrate|archive",
                         "--fix",
+                        "--container",
                         "--from",
                         "--to",
                         "--target",
@@ -42,7 +44,11 @@ def main() -> int:
         )
         return 0
 
-    return run_proven(["doctor", args.action, *unknown])
+    cmd = ["doctor"]
+    if args.container:
+        cmd.append("--container")
+    cmd.extend([args.action, *unknown])
+    return run_proven(cmd)
 
 
 if __name__ == "__main__":

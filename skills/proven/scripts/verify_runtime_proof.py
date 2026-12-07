@@ -15,6 +15,7 @@ def main() -> int:
     parser.add_argument("--mutation-check", action="store_true")
     parser.add_argument("--max-mutants", type=int, default=3)
     parser.add_argument("--pytest-args", default=None)
+    parser.add_argument("--strict", "--fail-on-error", dest="strict", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--schema", action="store_true")
     args = parser.parse_args()
@@ -33,6 +34,8 @@ def main() -> int:
                         "--mutation-check",
                         "--max-mutants",
                         "--pytest-args",
+                        "--strict",
+                        "--fail-on-error",
                         "--json",
                     ],
                 },
@@ -61,6 +64,8 @@ def main() -> int:
         cmd.append("--mutation-check")
     if args.pytest_args:
         cmd.extend(["--pytest-args", args.pytest_args])
+    if args.strict:
+        cmd.append("--strict")
     if args.json:
         cmd.append("--json")
     return run_proven(cmd)

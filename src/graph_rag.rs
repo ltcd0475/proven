@@ -231,6 +231,173 @@ impl CodeGraphRAG {
         Self::render_prompt_block(target_id, &nodes, max_tokens)
     }
 
+    pub fn build_prompt_with_neighbors(
+        repo_path: &Path,
+        target_id: &str,
+        callers: &[String],
+        callees: &[String],
+        max_tokens: usize,
+    ) -> String {
+        let mut seen: HashSet<String> = HashSet::new();
+        let target_clean = target_id
+            .trim()
+            .strip_prefix("FUNC:")
+            .or_else(|| target_id.trim().strip_prefix("CLASS:"))
+            .or_else(|| target_id.trim().strip_prefix("FILE:"))
+            .unwrap_or(target_id.trim())
+            .to_string();
+        seen.insert(target_id.trim().to_string());
+        seen.insert(target_clean.clone());
+
+        let normalize_fn_sym = |s: &str| -> String {
+            let t = s.trim();
+            if t.starts_with("FUNC:") || t.starts_with("CLASS:") || t.starts_with("FILE:") {
+                t.to_string()
+            } else {
+                format!("FUNC:{}", t)
+            }
+        };
+
+        let mut caller_nodes = Vec::new();
+        for (idx, caller) in callers.iter().enumerate() {
+            let sym = normalize_fn_sym(caller);
+            let bare = sym.strip_prefix("FUNC:").unwrap_or(&sym).to_string();
+            if seen.insert(sym.clone()) && seen.insert(bare) {
+                let score = (0.94 - (idx as f64 * 0.05)).max(0.20);
+                caller_nodes.push(AttendedNode {
+                    symbol: sym.clone(),
+                    node_type: "Function".to_string(),
+                    attention_score: score,
+                    hop_distance: 1,
+                    relation: "called_by".to_string(),
+                    path: format!("{} --(calls)--> {}", sym, target_id),
+                    semantic_rationale: "Direct caller (hop 1)".to_string(),
+                });
+            }
+        }
+
+        let mut callee_nodes = Vec::new();
+        for (idx, callee) in callees.iter().enumerate() {
+            let sym = normalize_fn_sym(callee);
+            let bare = sym.strip_prefix("FUNC:").unwrap_or(&sym).to_string();
+            if seen.insert(sym.clone()) && seen.insert(bare) {
+                let score = (0.86 - (idx as f64 * 0.05)).max(0.20);
+                callee_nodes.push(AttendedNode {
+                    symbol: sym.clone(),
+                    node_type: "Function".to_string(),
+                    attention_score: score,
+                    hop_distance: 1,
+                    relation: "calls".to_string(),
+                    path: format!("{} --(calls)--> {}", target_id, sym),
+                    semantic_rationale: "Direct callee (hop 1)".to_string(),
+                });
+            }
+        }
+
+        // Collect 2-hop neighbors from the repository graph
+        let mut two_hop_nodes = Vec::new();
+        let graph = build_repo_graph_parallel(repo_path);
+        if let Some(root_id) = Self::resolve_node_id(&graph, target_id) {
+            seen.insert(root_id.clone());
+            let mut visited: HashSet<String> = HashSet::new();
+            visited.insert(root_id.clone());
+            let mut queue: VecDeque<(String, usize, f64, String)> = VecDeque::new();
+            queue.push_back((root_id.clone(), 0, 1.0, root_id.clone()));
+
+            let mut hop2_candidates: Vec<(String, f64, String, String, String)> = Vec::new();
+            while let Some((curr_id, curr_hop, curr_w, curr_path)) = queue.pop_front() {
+                if curr_hop >= 2 {
+                    continue;
+                }
+                for edge in &graph.edges {
+                    let is_dep = matches!(
+                        edge.relation.to_ascii_lowercase().as_str(),
+                        "calls" | "imports" | "uses" | "instantiates"
+                    );
+                    if !is_dep {
+                        continue;
+                    }
+                    let next_opt = if edge.src == curr_id && edge.dst != root_id {
+                        Some((edge.dst.clone(), format!("{} --({})--> {}", curr_path, edge.relation, edge.dst)))
+                    } else if edge.dst == curr_id && edge.src != root_id {
+                        Some((edge.src.clone(), format!("{} --({})--> {}", edge.src, edge.relation, curr_path)))
+                    } else {
+                        None
+                    };
+                    if let Some((next_id, next_path)) = next_opt
+                        && let Some(next_node) = graph.nodes.get(&next_id)
+                        && matches!(next_node.node_type.as_str(), "Function" | "Class" | "File")
+                    {
+                        let w = Self::relation_weight(&edge.relation);
+                        let decayed = curr_w * w * 0.75_f64.powi(curr_hop as i32);
+                        if curr_hop + 1 == 2 {
+                            hop2_candidates.push((
+                                next_id.clone(),
+                                decayed,
+                                edge.relation.clone(),
+                                next_path.clone(),
+                                next_node.node_type.clone(),
+                            ));
+                        }
+                        if visited.insert(next_id.clone()) && curr_hop + 1 < 2 {
+                            queue.push_back((next_id, curr_hop + 1, decayed, next_path));
+                        }
+                    }
+                }
+            }
+
+            hop2_candidates.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            for (sym, score, rel, path, ntype) in hop2_candidates {
+                let bare = sym
+                    .strip_prefix("FUNC:")
+                    .or_else(|| sym.strip_prefix("CLASS:"))
+                    .or_else(|| sym.strip_prefix("FILE:"))
+                    .unwrap_or(&sym)
+                    .to_string();
+                if seen.insert(sym.clone()) && seen.insert(bare) {
+                    two_hop_nodes.push(AttendedNode {
+                        symbol: sym,
+                        node_type: ntype,
+                        attention_score: score.clamp(0.10, 0.75),
+                        hop_distance: 2,
+                        relation: rel,
+                        path,
+                        semantic_rationale: "2-hop neighbor".to_string(),
+                    });
+                }
+            }
+        }
+
+        // Balance callers, callees, and 2-hop neighbors within the 120-token budget
+        let mut combined = Vec::new();
+        if let Some(c) = caller_nodes.first().cloned() {
+            combined.push(c);
+        }
+        if let Some(c) = callee_nodes.first().cloned() {
+            combined.push(c);
+        }
+        if let Some(n) = two_hop_nodes.first().cloned() {
+            combined.push(n);
+        }
+        for n in caller_nodes
+            .into_iter()
+            .skip(1)
+            .chain(callee_nodes.into_iter().skip(1))
+            .chain(two_hop_nodes.into_iter().skip(1))
+        {
+            if combined.len() >= 5 {
+                break;
+            }
+            combined.push(n);
+        }
+
+        Self::render_prompt_block(target_id, &combined, max_tokens)
+    }
+
     pub fn render_prompt_block(
         target_id: &str,
         attended_nodes: &[AttendedNode],
@@ -239,26 +406,25 @@ impl CodeGraphRAG {
         if attended_nodes.is_empty() {
             return String::new();
         }
+        let max_chars = max_tokens * 4;
         let mut lines = vec![
             "### CODE GRAPHRAG (Topological Attention Context)".to_string(),
             format!("Target: `{}`", target_id),
         ];
-        for node in attended_nodes.iter().take(4) {
-            lines.push(format!(
+        let mut current_len = lines.join("\n").len();
+        for node in attended_nodes.iter().take(5) {
+            let line = format!(
                 "- **[Attn: {:.2}]** `{}` ({} | {})",
                 node.attention_score, node.symbol, node.relation, node.semantic_rationale
-            ));
+            );
+            if current_len + 1 + line.len() <= max_chars {
+                current_len += 1 + line.len();
+                lines.push(line);
+            }
         }
         let full = lines.join("\n");
-        let max_chars = max_tokens * 4;
         if full.len() > max_chars {
-            lines.truncate(3);
-            let joined = lines.join("\n");
-            if joined.len() > max_chars {
-                joined.chars().take(max_chars).collect()
-            } else {
-                joined
-            }
+            full.chars().take(max_chars).collect()
         } else {
             full
         }
@@ -338,34 +504,115 @@ impl CodeGraphRAG {
         None
     }
 
+    fn is_incoming_dependency_relation(rel: &str) -> bool {
+        matches!(
+            rel.trim().to_ascii_lowercase().as_str(),
+            "calls" | "imports" | "uses" | "instantiates"
+        )
+    }
+
     pub fn predict_impact(repo_path: &Path, target_symbol: &str, mode: &str) -> ImpactPredictionResult {
         let project = repo_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("default")
             .to_string();
-        let attn = Self::extract_subgraph_attention(repo_path, target_symbol, 3, 10, mode);
+        let clean_target = target_symbol.trim().to_string();
+        let graph = build_repo_graph_parallel(repo_path);
+        let resolved_id = Self::resolve_node_id(&graph, &clean_target);
+        let effective_target = resolved_id.clone().unwrap_or(clean_target);
+
         let mut direct_dependents = Vec::new();
         let mut latent_risk_candidates = Vec::new();
 
-        for node in attn.attended_nodes {
-            let dep = ImpactDependent {
-                symbol: node.symbol,
-                node_type: node.node_type,
-                score: node.attention_score,
-                relation: node.relation,
-                path: node.path,
-            };
-            if node.hop_distance <= 1 {
-                direct_dependents.push(dep);
-            } else {
-                latent_risk_candidates.push(dep);
+        if let Some(root_id) = resolved_id {
+            let max_hops = 3usize;
+            let mut visited_min_hop: HashMap<String, usize> = HashMap::new();
+            visited_min_hop.insert(root_id.clone(), 0);
+
+            let mut scores: HashMap<String, (f64, usize, String, String)> = HashMap::new();
+            let mut queue: VecDeque<(String, usize, f64, String)> = VecDeque::new();
+            queue.push_back((root_id.clone(), 0, 1.0, root_id.clone()));
+
+            while let Some((curr_id, curr_hop, curr_w, curr_path)) = queue.pop_front() {
+                if curr_hop >= max_hops {
+                    continue;
+                }
+                for edge in &graph.edges {
+                    if edge.dst != curr_id || edge.src == root_id {
+                        continue;
+                    }
+                    if !Self::is_incoming_dependency_relation(&edge.relation) {
+                        continue;
+                    }
+                    let Some(src_node) = graph.nodes.get(&edge.src) else {
+                        continue;
+                    };
+                    if !matches!(src_node.node_type.as_str(), "Function" | "Class" | "File") {
+                        continue;
+                    }
+                    let next_hop = curr_hop + 1;
+                    let w = Self::relation_weight(&edge.relation);
+                    let decayed = curr_w * w * 0.75_f64.powi(curr_hop as i32);
+                    let next_path = format!("{} --({})--> {}", edge.src, edge.relation, curr_path);
+
+                    let entry = scores.entry(edge.src.clone()).or_insert((
+                        0.0,
+                        next_hop,
+                        edge.relation.clone(),
+                        next_path.clone(),
+                    ));
+                    entry.0 += decayed;
+                    if next_hop < entry.1 {
+                        entry.1 = next_hop;
+                        entry.2 = edge.relation.clone();
+                        entry.3 = next_path.clone();
+                    }
+
+                    let prev_best_hop = visited_min_hop.get(&edge.src).copied().unwrap_or(usize::MAX);
+                    if next_hop < prev_best_hop {
+                        visited_min_hop.insert(edge.src.clone(), next_hop);
+                        if next_hop < max_hops {
+                            queue.push_back((edge.src.clone(), next_hop, decayed, next_path));
+                        }
+                    }
+                }
+            }
+
+            let mut ranked: Vec<(String, f64, usize, String, String)> = scores
+                .into_iter()
+                .map(|(k, (sc, h, r, p))| (k, sc.clamp(0.05, 1.0), h, r, p))
+                .collect();
+            ranked.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+
+            for (node_id, attn, hop, rel, path) in ranked.into_iter().take(10) {
+                let ntype = graph
+                    .nodes
+                    .get(&node_id)
+                    .map(|n| n.node_type.clone())
+                    .unwrap_or_else(|| "Function".to_string());
+                let dep = ImpactDependent {
+                    symbol: node_id,
+                    node_type: ntype,
+                    score: (attn * 100.0).round() / 100.0,
+                    relation: rel,
+                    path,
+                };
+                if hop <= 1 {
+                    direct_dependents.push(dep);
+                } else {
+                    latent_risk_candidates.push(dep);
+                }
             }
         }
 
-        let target_type = if attn.target_id.starts_with("CLASS:") {
+        let target_type = if effective_target.starts_with("CLASS:") {
             "Class".to_string()
-        } else if attn.target_id.starts_with("FILE:") {
+        } else if effective_target.starts_with("FILE:") {
             "File".to_string()
         } else {
             "Function".to_string()
@@ -374,7 +621,7 @@ impl CodeGraphRAG {
         ImpactPredictionResult {
             status: "success".to_string(),
             project,
-            target: attn.target_id,
+            target: effective_target,
             target_type,
             mode: mode.to_string(),
             direct_impact_count: direct_dependents.len(),
@@ -529,5 +776,63 @@ impl CodeGraphRAG {
             top_engineers,
             related_files,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_predict_impact_incoming_only_and_neighbor_prompt() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("src")).expect("mkdir");
+        fs::write(
+            repo.join("src/flow.py"),
+            r#"def leaf(x: int) -> int:
+    return x + 1
+
+def mid(x: int) -> int:
+    return leaf(x)
+
+def top(x: int) -> int:
+    return mid(x)
+"#,
+        )
+        .expect("write flow");
+
+        let impact = CodeGraphRAG::predict_impact(repo, "FUNC:mid", "deterministic");
+        let direct_syms: Vec<&str> = impact
+            .direct_dependents
+            .iter()
+            .map(|d| d.symbol.as_str())
+            .collect();
+        let latent_syms: Vec<&str> = impact
+            .latent_risk_candidates
+            .iter()
+            .map(|d| d.symbol.as_str())
+            .collect();
+        assert!(direct_syms.contains(&"FUNC:top"), "direct={:?}", direct_syms);
+        assert!(!direct_syms.contains(&"FUNC:leaf"), "callee must not be direct dependent: {:?}", direct_syms);
+        assert!(!direct_syms.iter().any(|s| s.starts_with("FILE:")), "defines edge must be excluded: {:?}", direct_syms);
+        assert!(latent_syms.is_empty() || !latent_syms.contains(&"FUNC:leaf"));
+
+        let leaf_impact = CodeGraphRAG::predict_impact(repo, "FUNC:leaf", "deterministic");
+        assert!(leaf_impact.direct_dependents.iter().any(|d| d.symbol == "FUNC:mid"));
+        assert!(leaf_impact.latent_risk_candidates.iter().any(|d| d.symbol == "FUNC:top"));
+
+        let prompt = CodeGraphRAG::build_prompt_with_neighbors(
+            repo,
+            "FUNC:mid",
+            &["FUNC:top".to_string()],
+            &["leaf".to_string()],
+            120,
+        );
+        assert!(prompt.contains("FUNC:top"), "prompt={}", prompt);
+        assert!(prompt.contains("FUNC:leaf"), "prompt={}", prompt);
+        assert!(prompt.len() <= 480, "len={}", prompt.len());
     }
 }

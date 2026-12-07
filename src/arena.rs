@@ -129,10 +129,12 @@ impl TriAgentArena {
         red_swarm_summary.insert("Red3_ChaosPoisoner".to_string(), 0);
 
         let mut mutation_score = 0.0;
+        let mut mutants_survived = usize::MAX;
         let mut reflexion_prompt = None;
 
         if let Some(m_proof) = &proof.mutation_proof {
             mutation_score = m_proof.mutation_score;
+            mutants_survived = m_proof.mutants_survived;
             for d in &m_proof.details {
                 *red_swarm_summary.entry(d.persona.clone()).or_insert(0) += 1;
             }
@@ -142,8 +144,12 @@ impl TriAgentArena {
         }
 
         let is_titanium = proof.proof_grade == "TITANIUM";
+        let is_silver_qualifying = proof.proof_grade == "SILVER"
+            && (mutation_score >= 0.80 || (mutants_survived <= 1 && round_no >= 2));
         let stop_condition = if is_titanium {
             "TITANIUM_VICTORY".to_string()
+        } else if is_silver_qualifying {
+            "SILVER_ACCEPTED".to_string()
         } else if round_no >= Self::MAX_ROUNDS {
             GraphMemoryManager::pin_lesson_with_test(
                 repo_path,

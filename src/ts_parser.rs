@@ -3,6 +3,7 @@ use crate::ast_graph::{
     strip_python_string_prefix,
 };
 use crate::models::FunctionSpan;
+use std::collections::HashMap;
 use std::path::Path;
 use tree_sitter::{Language, Node, Parser};
 
@@ -235,27 +236,57 @@ fn strip_python_inline_comment_preserving_quotes(line: &str) -> &str {
     line
 }
 
-fn format_python_signature(src: &str, raw_name: &str, params_node: Option<Node<'_>>) -> String {
-    let Some(pnode) = params_node else {
-        return format!("def {}()", raw_name);
+fn format_python_signature(
+    src: &str,
+    fn_node: Node<'_>,
+    raw_name: &str,
+    params_node: Option<Node<'_>>,
+) -> String {
+    let mut fn_cursor = fn_node.walk();
+    let is_async = fn_node
+        .children(&mut fn_cursor)
+        .any(|ch| !ch.is_named() && node_text(ch, src) == "async");
+    let prefix = if is_async { "async def" } else { "def" };
+
+    let params_part = if let Some(pnode) = params_node {
+        let s = pnode.start_byte().min(src.len());
+        let e = pnode.end_byte().min(src.len());
+        if e > s {
+            let slice = &src[s..e];
+            let inner = slice
+                .strip_prefix('(')
+                .and_then(|rest| rest.strip_suffix(')'))
+                .unwrap_or(slice);
+            let cleaned_lines: Vec<&str> = inner
+                .lines()
+                .map(|l| strip_python_inline_comment_preserving_quotes(l).trim())
+                .filter(|l| !l.is_empty())
+                .collect();
+            cleaned_lines.join(" ").trim().to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
     };
-    let s = pnode.start_byte().min(src.len());
-    let e = pnode.end_byte().min(src.len());
-    if e <= s {
-        return format!("def {}()", raw_name);
+
+    let ret_part = fn_node
+        .child_by_field_name("return_type")
+        .map(|rt| {
+            let raw = node_text(rt, src);
+            let cleaned: Vec<&str> = raw
+                .lines()
+                .map(|l| strip_python_inline_comment_preserving_quotes(l).trim())
+                .filter(|l| !l.is_empty())
+                .collect();
+            cleaned.join(" ").trim().to_string()
+        })
+        .filter(|s| !s.is_empty());
+
+    match ret_part {
+        Some(rt) => format!("{} {}({}) -> {}", prefix, raw_name, params_part, rt),
+        None => format!("{} {}({})", prefix, raw_name, params_part),
     }
-    let slice = &src[s..e];
-    let inner = slice
-        .strip_prefix('(')
-        .and_then(|rest| rest.strip_suffix(')'))
-        .unwrap_or(slice);
-    let cleaned_lines: Vec<&str> = inner
-        .lines()
-        .map(|l| strip_python_inline_comment_preserving_quotes(l).trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    let joined = cleaned_lines.join(" ");
-    format!("def {}({})", raw_name, joined.trim())
 }
 
 fn extract_python_docstring(src: &str, body_node: Node<'_>) -> (String, Option<(usize, usize)>) {
@@ -334,6 +365,206 @@ fn extract_python_callable_name(func_node: Node<'_>, src: &str) -> Option<String
     }
 }
 
+fn is_ignored_python_type(sym: &str) -> bool {
+    matches!(
+        sym,
+        "int"
+            | "str"
+            | "float"
+            | "bool"
+            | "bytes"
+            | "bytearray"
+            | "complex"
+            | "object"
+            | "None"
+            | "Any"
+            | "Optional"
+            | "Union"
+            | "List"
+            | "Dict"
+            | "Set"
+            | "FrozenSet"
+            | "Tuple"
+            | "Sequence"
+            | "Mapping"
+            | "MutableMapping"
+            | "Iterable"
+            | "Iterator"
+            | "Callable"
+            | "Type"
+            | "Literal"
+            | "Annotated"
+            | "Final"
+            | "ClassVar"
+            | "Self"
+            | "Never"
+            | "NoReturn"
+            | "Awaitable"
+            | "Coroutine"
+            | "Generator"
+            | "AsyncGenerator"
+            | "list"
+            | "dict"
+            | "set"
+            | "frozenset"
+            | "tuple"
+            | "type"
+            | "callable"
+            | "Depends"
+    )
+}
+
+fn collect_python_type_uses(node: Node<'_>, src: &str, uses: &mut Vec<String>) {
+    match node.kind() {
+        "call" => return,
+        "identifier" => {
+            let sym = node_text(node, src).trim();
+            if !sym.is_empty() && !is_ignored_python_type(sym) {
+                push_unique(uses, sym.to_string());
+            }
+            return;
+        }
+        "attribute" => {
+            if let Some(sym) = extract_python_callable_name(node, src) {
+                let tail = sym.rsplit('.').next().unwrap_or(&sym);
+                if !is_ignored_python_type(&sym) && !is_ignored_python_type(tail) {
+                    push_unique(uses, sym);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_python_type_uses(child, src, uses);
+    }
+}
+
+fn collect_python_depends_and_calls(
+    node: Node<'_>,
+    src: &str,
+    calls: &mut Vec<String>,
+    uses: &mut Vec<String>,
+) {
+    if node.kind() == "call"
+        && let Some(fn_node) = node.child_by_field_name("function")
+        && let Some(sym) = extract_python_callable_name(fn_node, src)
+    {
+        record_call_symbol(&sym, false, calls, uses);
+        if (sym == "Depends" || sym.ends_with(".Depends"))
+            && let Some(args_node) = node.child_by_field_name("arguments")
+        {
+            let mut arg_cur = args_node.walk();
+            for arg in args_node.named_children(&mut arg_cur) {
+                let target_node = if arg.kind() == "keyword_argument" {
+                    arg.child_by_field_name("value")
+                } else {
+                    Some(arg)
+                };
+                if let Some(tn) = target_node
+                    && let Some(dep_sym) = extract_python_callable_name(tn, src)
+                {
+                    record_call_symbol(&dep_sym, false, calls, uses);
+                }
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_python_depends_and_calls(child, src, calls, uses);
+    }
+}
+
+fn collect_python_param_and_return_deps(
+    fn_node: Node<'_>,
+    src: &str,
+    calls: &mut Vec<String>,
+    uses: &mut Vec<String>,
+) {
+    if let Some(params_node) = fn_node.child_by_field_name("parameters") {
+        collect_python_depends_and_calls(params_node, src, calls, uses);
+        let mut cursor = params_node.walk();
+        for child in params_node.named_children(&mut cursor) {
+            if let Some(ty_node) = child.child_by_field_name("type") {
+                collect_python_type_uses(ty_node, src, uses);
+            } else if child.kind() == "type" {
+                collect_python_type_uses(child, src, uses);
+            }
+        }
+    }
+    if let Some(ret_node) = fn_node.child_by_field_name("return_type") {
+        collect_python_type_uses(ret_node, src, uses);
+    }
+}
+
+fn extract_python_decorator_calls(
+    dec_node: Node<'_>,
+    src: &str,
+    calls: &mut Vec<String>,
+    uses: &mut Vec<String>,
+) {
+    let mut cursor = dec_node.walk();
+    for child in dec_node.named_children(&mut cursor) {
+        match child.kind() {
+            "call" => {
+                if let Some(fn_node) = child.child_by_field_name("function")
+                    && let Some(sym) = extract_python_callable_name(fn_node, src)
+                {
+                    record_call_symbol(&sym, false, calls, uses);
+                }
+                if let Some(args_node) = child.child_by_field_name("arguments") {
+                    collect_python_depends_and_calls(args_node, src, calls, uses);
+                }
+            }
+            "identifier" | "attribute" => {
+                if let Some(sym) = extract_python_callable_name(child, src) {
+                    record_call_symbol(&sym, false, calls, uses);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_python_class_fields(
+    body_node: Node<'_>,
+    src: &str,
+) -> (Option<String>, Vec<String>) {
+    let mut fields = Vec::new();
+    let mut cls_uses = Vec::new();
+    let mut cursor = body_node.walk();
+    for stmt in body_node.named_children(&mut cursor) {
+        if stmt.kind() != "expression_statement" {
+            continue;
+        }
+        let mut inner_cur = stmt.walk();
+        let Some(expr) = stmt.named_children(&mut inner_cur).next() else {
+            continue;
+        };
+        if expr.kind() == "assignment"
+            && let (Some(left), Some(ty)) = (
+                expr.child_by_field_name("left"),
+                expr.child_by_field_name("type"),
+            )
+            && left.kind() == "identifier"
+        {
+            let fname = node_text(left, src).trim();
+            let ftype = collapse_whitespace(node_text(ty, src));
+            if !fname.is_empty() && !ftype.is_empty() && fields.len() < 20 {
+                fields.push(format!("{}: {}", fname, ftype));
+            }
+            collect_python_type_uses(ty, src, &mut cls_uses);
+        }
+    }
+    let sig = if fields.is_empty() {
+        None
+    } else {
+        Some(format!("fields: {}", fields.join(", ")))
+    };
+    (sig, cls_uses)
+}
+
 fn collect_python_body_calls(
     node: Node<'_>,
     src: &str,
@@ -367,7 +598,119 @@ struct WalkCtx<'a> {
     file_lang: &'a str,
     imports: Vec<String>,
     classes: Vec<String>,
+    class_signatures: HashMap<String, String>,
+    class_uses: HashMap<String, Vec<String>>,
     functions: Vec<FunctionSpan>,
+}
+
+fn handle_python_class(
+    node: Node<'_>,
+    enclosing_class: Option<&str>,
+    extra_uses: &[String],
+    ctx: &mut WalkCtx<'_>,
+) {
+    let cls_name = node
+        .child_by_field_name("name")
+        .map(|n| node_text(n, ctx.content).to_string())
+        .unwrap_or_default();
+    if !cls_name.is_empty() {
+        push_unique(&mut ctx.classes, cls_name.clone());
+        for u in extra_uses {
+            push_unique(ctx.class_uses.entry(cls_name.clone()).or_default(), u.clone());
+        }
+    }
+    if let Some(body) = node.child_by_field_name("body") {
+        if !cls_name.is_empty() {
+            let (sig_opt, field_uses) = extract_python_class_fields(body, ctx.content);
+            if let Some(sig) = sig_opt {
+                ctx.class_signatures.insert(cls_name.clone(), sig);
+            }
+            for u in field_uses {
+                push_unique(ctx.class_uses.entry(cls_name.clone()).or_default(), u);
+            }
+        }
+        let next_cls = if cls_name.is_empty() {
+            enclosing_class
+        } else {
+            Some(cls_name.as_str())
+        };
+        let mut cursor = body.walk();
+        for child in body.named_children(&mut cursor) {
+            walk_python_ast(child, next_cls, ctx);
+        }
+    }
+}
+
+fn handle_python_function(
+    node: Node<'_>,
+    enclosing_class: Option<&str>,
+    extra_calls: &[String],
+    extra_uses: &[String],
+    ctx: &mut WalkCtx<'_>,
+) {
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    let raw_name = node_text(name_node, ctx.content);
+    let body_node = node.child_by_field_name("body");
+    let start_line = byte_to_line_1based(ctx.line_starts, node.start_byte());
+    let end_line = trimmed_end_line_1based(
+        ctx.content,
+        ctx.line_starts,
+        node.start_byte(),
+        node.end_byte(),
+    )
+    .max(start_line);
+    let qual_name = match enclosing_class {
+        Some(cls) if !cls.is_empty() => format!("{}.{}", cls, raw_name),
+        _ => raw_name.to_string(),
+    };
+    let signature = format_python_signature(
+        ctx.content,
+        node,
+        raw_name,
+        node.child_by_field_name("parameters"),
+    );
+    let (docstring, skip_doc) = body_node
+        .map(|b| extract_python_docstring(ctx.content, b))
+        .unwrap_or_default();
+    let mut calls = Vec::new();
+    let mut uses = Vec::new();
+    for c in extra_calls {
+        push_unique(&mut calls, c.clone());
+    }
+    for u in extra_uses {
+        push_unique(&mut uses, u.clone());
+    }
+    collect_python_param_and_return_deps(node, ctx.content, &mut calls, &mut uses);
+    if let Some(b) = body_node {
+        collect_python_body_calls(b, ctx.content, skip_doc, &mut calls, &mut uses);
+    }
+    let slice_end = end_line.min(ctx.lines.len());
+    let fn_source = if start_line >= 1 && start_line <= slice_end {
+        ctx.lines[start_line - 1..slice_end].join("\n")
+    } else {
+        String::new()
+    };
+    ctx.functions.push(FunctionSpan {
+        function_id: format!("FUNC:{}", qual_name),
+        name: qual_name,
+        start: start_line,
+        end: end_line,
+        signature,
+        docstring,
+        source: fn_source,
+        language: "python".to_string(),
+        calls,
+        uses,
+    });
+    // Nested inner defs belong to their lexical enclosing function scope (no class prefix).
+    if let Some(b) = body_node {
+        let mut cursor = b.walk();
+        for child in b.named_children(&mut cursor) {
+            walk_python_ast(child, None, ctx);
+        }
+    }
 }
 
 fn walk_python_ast(node: Node<'_>, enclosing_class: Option<&str>, ctx: &mut WalkCtx<'_>) {
@@ -379,80 +722,42 @@ fn walk_python_ast(node: Node<'_>, enclosing_class: Option<&str>, ctx: &mut Walk
             }
             return;
         }
-        "class_definition" => {
-            let cls_name = node
-                .child_by_field_name("name")
-                .map(|n| node_text(n, ctx.content).to_string())
-                .unwrap_or_default();
-            if !cls_name.is_empty() {
-                push_unique(&mut ctx.classes, cls_name.clone());
+        "decorated_definition" => {
+            let mut dec_calls = Vec::new();
+            let mut dec_uses = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "decorator" {
+                    extract_python_decorator_calls(child, ctx.content, &mut dec_calls, &mut dec_uses);
+                }
             }
-            if let Some(body) = node.child_by_field_name("body") {
-                let next_cls = if cls_name.is_empty() {
-                    enclosing_class
-                } else {
-                    Some(cls_name.as_str())
-                };
-                let mut cursor = body.walk();
-                for child in body.named_children(&mut cursor) {
-                    walk_python_ast(child, next_cls, ctx);
+            if let Some(def_node) = node.child_by_field_name("definition") {
+                match def_node.kind() {
+                    "function_definition" => {
+                        handle_python_function(
+                            def_node,
+                            enclosing_class,
+                            &dec_calls,
+                            &dec_uses,
+                            ctx,
+                        );
+                    }
+                    "class_definition" => {
+                        handle_python_class(def_node, enclosing_class, &dec_uses, ctx);
+                    }
+                    _ => {
+                        walk_python_ast(def_node, enclosing_class, ctx);
+                    }
                 }
             }
             return;
         }
+        "class_definition" => {
+            handle_python_class(node, enclosing_class, &[], ctx);
+            return;
+        }
         "function_definition" => {
-            let Some(name_node) = node.child_by_field_name("name") else {
-                return;
-            };
-            let raw_name = node_text(name_node, ctx.content);
-            let body_node = node.child_by_field_name("body");
-            let start_line = byte_to_line_1based(ctx.line_starts, node.start_byte());
-            let end_line = trimmed_end_line_1based(
-                ctx.content,
-                ctx.line_starts,
-                node.start_byte(),
-                node.end_byte(),
-            )
-            .max(start_line);
-            let qual_name = match enclosing_class {
-                Some(cls) if !cls.is_empty() => format!("{}.{}", cls, raw_name),
-                _ => raw_name.to_string(),
-            };
-            let signature =
-                format_python_signature(ctx.content, raw_name, node.child_by_field_name("parameters"));
-            let (docstring, skip_doc) = body_node
-                .map(|b| extract_python_docstring(ctx.content, b))
-                .unwrap_or_default();
-            let mut calls = Vec::new();
-            let mut uses = Vec::new();
-            if let Some(b) = body_node {
-                collect_python_body_calls(b, ctx.content, skip_doc, &mut calls, &mut uses);
-            }
-            let slice_end = end_line.min(ctx.lines.len());
-            let fn_source = if start_line >= 1 && start_line <= slice_end {
-                ctx.lines[start_line - 1..slice_end].join("\n")
-            } else {
-                String::new()
-            };
-            ctx.functions.push(FunctionSpan {
-                function_id: format!("FUNC:{}", qual_name),
-                name: qual_name,
-                start: start_line,
-                end: end_line,
-                signature,
-                docstring,
-                source: fn_source,
-                language: "python".to_string(),
-                calls,
-                uses,
-            });
-            // Nested inner defs belong to their lexical enclosing function scope (no class prefix).
-            if let Some(b) = body_node {
-                let mut cursor = b.walk();
-                for child in b.named_children(&mut cursor) {
-                    walk_python_ast(child, None, ctx);
-                }
-            }
+            handle_python_function(node, enclosing_class, &[], &[], ctx);
             return;
         }
         _ => {}
@@ -539,19 +844,29 @@ fn strip_comments_only(line: &str, in_block_comment: &mut bool) -> String {
     out
 }
 
-fn extract_cpp_fn_name<'a>(decl_node: Node<'_>, src: &'a str) -> Option<&'a str> {
+fn extract_cpp_fn_name(decl_node: Node<'_>, src: &str) -> Option<(Option<String>, String)> {
     let mut cur = decl_node;
+    let mut scope_cls: Option<String> = None;
     for _ in 0..16 {
         match cur.kind() {
             "identifier" | "field_identifier" | "destructor_name" | "operator_name" => {
-                return Some(node_text(cur, src));
+                return Some((scope_cls, node_text(cur, src).to_string()));
             }
             "qualified_identifier" => {
+                if scope_cls.is_none()
+                    && let Some(sc) = cur.child_by_field_name("scope")
+                {
+                    let sc_txt = node_text(sc, src).trim();
+                    let last_sc = sc_txt.rsplit("::").next().unwrap_or(sc_txt).trim();
+                    if !last_sc.is_empty() {
+                        scope_cls = Some(last_sc.to_string());
+                    }
+                }
                 if let Some(name) = cur.child_by_field_name("name") {
                     cur = name;
                     continue;
                 }
-                return Some(node_text(cur, src));
+                return Some((scope_cls, node_text(cur, src).to_string()));
             }
             "function_declarator"
             | "pointer_declarator"
@@ -741,6 +1056,202 @@ fn extract_brace_call_symbol(call_node: Node<'_>, src: &str, grammar_tag: &str) 
     }
 }
 
+fn unquote_route_string(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('\'') && t.ends_with('\''))
+            || (t.starts_with('`') && t.ends_with('`')))
+    {
+        return Some(t[1..t.len() - 1].to_string());
+    }
+    None
+}
+
+fn is_route_http_method_name(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "get" => Some("GET"),
+        "post" => Some("POST"),
+        "put" => Some("PUT"),
+        "delete" | "del" => Some("DELETE"),
+        "patch" => Some("PATCH"),
+        "options" => Some("OPTIONS"),
+        "head" => Some("HEAD"),
+        "all" => Some("ALL"),
+        "any" | "handle" | "handlefunc" => Some("ANY"),
+        _ => None,
+    }
+}
+
+fn extract_route_call_info<'a>(
+    call_node: Node<'a>,
+    src: &str,
+    grammar_tag: &str,
+) -> Option<(&'static str, String, Vec<Node<'a>>)> {
+    if call_node.kind() != "call_expression" {
+        return None;
+    }
+    let fn_node = call_node.child_by_field_name("function")?;
+    let args_node = call_node.child_by_field_name("arguments")?;
+    let mut args = Vec::new();
+    let mut ac = args_node.walk();
+    for ch in args_node.named_children(&mut ac) {
+        args.push(ch);
+    }
+
+    let (method_raw, receiver_opt) = match fn_node.kind() {
+        "member_expression" => (
+            fn_node
+                .child_by_field_name("property")
+                .map(|p| node_text(p, src))?,
+            fn_node.child_by_field_name("object"),
+        ),
+        "selector_expression" => (
+            fn_node
+                .child_by_field_name("field")
+                .map(|p| node_text(p, src))?,
+            fn_node.child_by_field_name("operand"),
+        ),
+        "field_expression" => (
+            fn_node
+                .child_by_field_name("field")
+                .map(|p| node_text(p, src))?,
+            fn_node.child_by_field_name("value"),
+        ),
+        "scoped_identifier" => {
+            let full = node_text(fn_node, src);
+            let tail = full.rsplit("::").next().unwrap_or(full);
+            (tail, None)
+        }
+        _ => return None,
+    };
+
+    let method_lower = method_raw.trim().to_ascii_lowercase();
+    if method_lower == "route" {
+        let first = args.first()?;
+        let path = unquote_route_string(node_text(*first, src))?;
+        return Some(("ROUTE", path, args.into_iter().skip(1).collect()));
+    }
+
+    let http_method = is_route_http_method_name(&method_lower)?;
+
+    // Pattern: `app.get("/path", ...)` / `mux.HandleFunc("/path", ...)` / `r.GET("/path", ...)`
+    if let Some(first) = args.first()
+        && let Some(path) = unquote_route_string(node_text(*first, src))
+        && (path.starts_with('/') || method_lower == "handlefunc" || method_lower == "handle")
+    {
+        return Some((http_method, path, args.into_iter().skip(1).collect()));
+    }
+
+    // Pattern: `app.route("/path").get(handler)` in TS/JS
+    if matches!(grammar_tag, "typescript" | "tsx" | "javascript")
+        && let Some(recv) = receiver_opt
+        && recv.kind() == "call_expression"
+        && let Some(recv_fn) = recv.child_by_field_name("function")
+        && recv_fn.kind() == "member_expression"
+        && recv_fn
+            .child_by_field_name("property")
+            .is_some_and(|p| node_text(p, src).eq_ignore_ascii_case("route"))
+        && let Some(recv_args) = recv.child_by_field_name("arguments")
+        && let Some(first_path_node) = recv_args.named_children(&mut recv_args.walk()).next()
+        && let Some(path) = unquote_route_string(node_text(first_path_node, src))
+    {
+        return Some((http_method, path, args));
+    }
+
+    None
+}
+
+fn extract_handler_ref_symbol(node: Node<'_>, src: &str, grammar_tag: &str) -> Option<String> {
+    let unwrapped = unwrap_paren_expr(node);
+    match unwrapped.kind() {
+        "identifier" => {
+            let txt = node_text(unwrapped, src).trim();
+            if !txt.is_empty() && !matches!(txt, "null" | "undefined" | "nil" | "true" | "false")
+            {
+                Some(txt.to_string())
+            } else {
+                None
+            }
+        }
+        "member_expression" => {
+            let prop = unwrapped.child_by_field_name("property")?;
+            let prop_txt = node_text(prop, src);
+            if let Some(obj) = unwrapped.child_by_field_name("object")
+                && obj.kind() == "identifier"
+            {
+                let obj_txt = node_text(obj, src);
+                if !matches!(obj_txt, "this" | "self") {
+                    return Some(format!("{}.{}", obj_txt, prop_txt));
+                }
+            }
+            Some(prop_txt.to_string())
+        }
+        "selector_expression" => {
+            let field = unwrapped.child_by_field_name("field")?;
+            let field_txt = node_text(field, src);
+            if let Some(op) = unwrapped.child_by_field_name("operand")
+                && op.kind() == "identifier"
+            {
+                let op_txt = node_text(op, src);
+                if !matches!(op_txt, "this" | "self") {
+                    return Some(format!("{}.{}", op_txt, field_txt));
+                }
+            }
+            Some(field_txt.to_string())
+        }
+        "scoped_identifier" => Some(extract_scoped_call_name(
+            node_text(unwrapped, src),
+            matches!(grammar_tag, "rust" | "cpp"),
+        )),
+        _ => None,
+    }
+}
+
+fn collect_rust_route_arg_refs(
+    node: Node<'_>,
+    src: &str,
+    grammar_tag: &str,
+    calls: &mut Vec<String>,
+    uses: &mut Vec<String>,
+) {
+    if node.kind() == "call_expression" {
+        if let Some(fn_node) = node.child_by_field_name("function") {
+            let tail = match fn_node.kind() {
+                "identifier" => node_text(fn_node, src),
+                "field_expression" => fn_node
+                    .child_by_field_name("field")
+                    .map(|f| node_text(f, src))
+                    .unwrap_or(""),
+                "scoped_identifier" => node_text(fn_node, src)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(""),
+                _ => "",
+            };
+            if (is_route_http_method_name(tail).is_some() || tail == "to")
+                && let Some(args_node) = node.child_by_field_name("arguments")
+            {
+                let mut ac = args_node.walk();
+                for arg in args_node.named_children(&mut ac) {
+                    if let Some(sym) = extract_handler_ref_symbol(arg, src, grammar_tag) {
+                        record_call_symbol(&sym, true, calls, uses);
+                    }
+                }
+            }
+            if fn_node.kind() == "field_expression"
+                && let Some(val) = fn_node.child_by_field_name("value")
+            {
+                collect_rust_route_arg_refs(val, src, grammar_tag, calls, uses);
+            }
+        }
+        return;
+    }
+    if let Some(sym) = extract_handler_ref_symbol(node, src, grammar_tag) {
+        record_call_symbol(&sym, true, calls, uses);
+    }
+}
+
 fn collect_brace_body_calls(
     node: Node<'_>,
     src: &str,
@@ -751,22 +1262,36 @@ fn collect_brace_body_calls(
     if let Some(sym) = extract_brace_call_symbol(node, src, grammar_tag) {
         record_call_symbol(&sym, true, calls, uses);
     }
+    if let Some((_method, _path, route_args)) = extract_route_call_info(node, src, grammar_tag) {
+        for arg in route_args {
+            if grammar_tag == "rust" {
+                collect_rust_route_arg_refs(arg, src, grammar_tag, calls, uses);
+            } else if let Some(sym) = extract_handler_ref_symbol(arg, src, grammar_tag) {
+                record_call_symbol(&sym, true, calls, uses);
+            }
+        }
+    }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         collect_brace_body_calls(child, src, grammar_tag, calls, uses);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_brace_function(
     ctx: &mut WalkCtx<'_>,
-    fn_name: &str,
+    raw_name: &str,
+    qual_name: &str,
+    allow_constructor: bool,
     span_start_byte: usize,
     span_end_byte: usize,
     body_node: Node<'_>,
+    extra_calls: &[String],
 ) {
-    if fn_name.is_empty()
+    if raw_name.is_empty()
+        || qual_name.is_empty()
         || matches!(
-            fn_name,
+            raw_name,
             "if" | "else"
                 | "for"
                 | "while"
@@ -775,7 +1300,6 @@ fn push_brace_function(
                 | "match"
                 | "return"
                 | "sizeof"
-                | "constructor"
                 | "function"
                 | "fn"
                 | "func"
@@ -785,6 +1309,7 @@ fn push_brace_function(
                 | "typedef"
                 | "defined"
         )
+        || (raw_name == "constructor" && !allow_constructor)
     {
         return;
     }
@@ -804,6 +1329,9 @@ fn push_brace_function(
 
     let mut calls = Vec::new();
     let mut uses = Vec::new();
+    for c in extra_calls {
+        record_call_symbol(c, true, &mut calls, &mut uses);
+    }
     collect_brace_body_calls(body_node, ctx.content, ctx.grammar_tag, &mut calls, &mut uses);
 
     let slice_end = end_line.min(ctx.lines.len());
@@ -814,8 +1342,8 @@ fn push_brace_function(
     };
 
     ctx.functions.push(FunctionSpan {
-        function_id: format!("FUNC:{}", fn_name),
-        name: fn_name.to_string(),
+        function_id: format!("FUNC:{}", qual_name),
+        name: qual_name.to_string(),
         start: start_line,
         end: end_line,
         signature,
@@ -873,7 +1401,450 @@ fn unwrap_paren_expr(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
-fn walk_brace_ast(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
+fn extract_rust_impl_type_name(node: Node<'_>, src: &str) -> Option<String> {
+    let mut cur = node;
+    for _ in 0..8 {
+        match cur.kind() {
+            "type_identifier" => return Some(node_text(cur, src).trim().to_string()),
+            "generic_type" | "reference_type" | "pointer_type" => {
+                cur = cur.child_by_field_name("type")?;
+            }
+            "scoped_type_identifier" => {
+                cur = cur.child_by_field_name("name")?;
+            }
+            _ => {
+                let raw = node_text(cur, src).split('<').next().unwrap_or("").trim();
+                let tail = raw.rsplit("::").next().unwrap_or(raw).trim();
+                return if tail.is_empty() {
+                    None
+                } else {
+                    Some(tail.to_string())
+                };
+            }
+        }
+    }
+    None
+}
+
+fn extract_go_receiver_type_name(recv_node: Node<'_>, src: &str) -> Option<String> {
+    let mut cursor = recv_node.walk();
+    for param in recv_node.named_children(&mut cursor) {
+        if param.kind() == "parameter_declaration"
+            && let Some(ty) = param.child_by_field_name("type")
+        {
+            let mut cur = ty;
+            for _ in 0..6 {
+                match cur.kind() {
+                    "type_identifier" => return Some(node_text(cur, src).trim().to_string()),
+                    "pointer_type" => {
+                        let mut pc = cur.walk();
+                        if let Some(inner) = cur.named_children(&mut pc).next() {
+                            cur = inner;
+                            continue;
+                        }
+                        break;
+                    }
+                    "generic_type" => {
+                        if let Some(inner) = cur.child_by_field_name("type") {
+                            cur = inner;
+                            continue;
+                        }
+                        break;
+                    }
+                    "qualified_type" => {
+                        if let Some(name) = cur.child_by_field_name("name") {
+                            cur = name;
+                            continue;
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let cleaned = node_text(cur, src)
+                .trim()
+                .trim_start_matches('*')
+                .split('[')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_ignored_brace_type(sym: &str) -> bool {
+    matches!(
+        sym,
+        "string"
+            | "number"
+            | "boolean"
+            | "void"
+            | "any"
+            | "unknown"
+            | "never"
+            | "null"
+            | "undefined"
+            | "object"
+            | "Array"
+            | "Record"
+            | "Partial"
+            | "Required"
+            | "Readonly"
+            | "Pick"
+            | "Omit"
+            | "Promise"
+            | "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "float32"
+            | "float64"
+            | "bool"
+            | "byte"
+            | "rune"
+            | "error"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "String"
+            | "str"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+            | "Arc"
+            | "Rc"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+    )
+}
+
+fn collect_brace_type_uses(node: Node<'_>, src: &str, uses: &mut Vec<String>) {
+    if matches!(node.kind(), "type_identifier" | "identifier") {
+        let sym = node_text(node, src).trim();
+        if !sym.is_empty() && !is_ignored_brace_type(sym) {
+            push_unique(uses, sym.to_string());
+        }
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_brace_type_uses(child, src, uses);
+    }
+}
+
+fn extract_ts_object_fields(
+    body_node: Node<'_>,
+    src: &str,
+) -> (Option<String>, Vec<String>) {
+    let mut fields = Vec::new();
+    let mut uses = Vec::new();
+    let mut cursor = body_node.walk();
+    for ch in body_node.named_children(&mut cursor) {
+        if ch.kind() == "property_signature"
+            && let Some(name_node) = ch.child_by_field_name("name")
+        {
+            let fname = node_text(name_node, src).trim();
+            let ftype = ch
+                .child_by_field_name("type")
+                .map(|ty| {
+                    collect_brace_type_uses(ty, src, &mut uses);
+                    collapse_whitespace(node_text(ty, src))
+                        .trim_start_matches(':')
+                        .trim()
+                        .to_string()
+                })
+                .unwrap_or_else(|| "any".to_string());
+            if !fname.is_empty() && fields.len() < 20 {
+                fields.push(format!("{}: {}", fname, ftype));
+            }
+        }
+    }
+    let sig = if fields.is_empty() {
+        None
+    } else {
+        Some(format!("fields: {}", fields.join(", ")))
+    };
+    (sig, uses)
+}
+
+fn extract_go_struct_fields(
+    struct_node: Node<'_>,
+    src: &str,
+) -> (Option<String>, Vec<String>) {
+    let mut fields = Vec::new();
+    let mut uses = Vec::new();
+    let mut sc = struct_node.walk();
+    for ch in struct_node.named_children(&mut sc) {
+        if ch.kind() == "field_declaration_list" {
+            let mut fc = ch.walk();
+            for field in ch.named_children(&mut fc) {
+                if field.kind() == "field_declaration" {
+                    let fname = field
+                        .child_by_field_name("name")
+                        .map(|n| collapse_whitespace(node_text(n, src)))
+                        .unwrap_or_default();
+                    if let Some(ty) = field.child_by_field_name("type") {
+                        collect_brace_type_uses(ty, src, &mut uses);
+                        let ftype = collapse_whitespace(node_text(ty, src));
+                        if !fname.is_empty() && fields.len() < 20 {
+                            fields.push(format!("{}: {}", fname, ftype));
+                        } else if !ftype.is_empty() && fields.len() < 20 {
+                            fields.push(ftype);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sig = if fields.is_empty() {
+        None
+    } else {
+        Some(format!("fields: {}", fields.join(", ")))
+    };
+    (sig, uses)
+}
+
+fn extract_rust_struct_fields(
+    struct_node: Node<'_>,
+    src: &str,
+) -> (Option<String>, Vec<String>) {
+    let mut fields = Vec::new();
+    let mut uses = Vec::new();
+    if let Some(body) = struct_node.child_by_field_name("body")
+        && body.kind() == "field_declaration_list"
+    {
+        let mut fc = body.walk();
+        for field in body.named_children(&mut fc) {
+            if field.kind() == "field_declaration"
+                && let (Some(name_node), Some(ty_node)) = (
+                    field.child_by_field_name("name"),
+                    field.child_by_field_name("type"),
+                )
+            {
+                let fname = node_text(name_node, src).trim();
+                let ftype = collapse_whitespace(node_text(ty_node, src));
+                collect_brace_type_uses(ty_node, src, &mut uses);
+                if !fname.is_empty() && !ftype.is_empty() && fields.len() < 20 {
+                    fields.push(format!("{}: {}", fname, ftype));
+                }
+            }
+        }
+    }
+    let sig = if fields.is_empty() {
+        None
+    } else {
+        Some(format!("fields: {}", fields.join(", ")))
+    };
+    (sig, uses)
+}
+
+fn collect_rust_inline_route_handlers<'a>(
+    node: Node<'a>,
+    default_method: &'static str,
+    src: &str,
+    out: &mut Vec<(&'static str, Node<'a>, Node<'a>)>,
+) {
+    let unwrapped = unwrap_paren_expr(node);
+    match unwrapped.kind() {
+        "closure_expression" => {
+            if let Some(body) = unwrapped.child_by_field_name("body") {
+                out.push((default_method, unwrapped, body));
+            }
+        }
+        "call_expression" => {
+            if let Some(fn_node) = unwrapped.child_by_field_name("function") {
+                let tail = match fn_node.kind() {
+                    "identifier" => node_text(fn_node, src),
+                    "field_expression" => fn_node
+                        .child_by_field_name("field")
+                        .map(|f| node_text(f, src))
+                        .unwrap_or(""),
+                    "scoped_identifier" => node_text(fn_node, src)
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(""),
+                    _ => "",
+                };
+                let next_method = is_route_http_method_name(tail).unwrap_or(default_method);
+                if fn_node.kind() == "field_expression"
+                    && let Some(recv) = fn_node.child_by_field_name("value")
+                {
+                    collect_rust_inline_route_handlers(recv, default_method, src, out);
+                }
+                if let Some(args_node) = unwrapped.child_by_field_name("arguments") {
+                    let mut ac = args_node.walk();
+                    for arg in args_node.named_children(&mut ac) {
+                        collect_rust_inline_route_handlers(arg, next_method, src, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_route_call_node(
+    call_node: Node<'_>,
+    in_function: bool,
+    ctx: &mut WalkCtx<'_>,
+) -> bool {
+    let Some((raw_method, path, route_args)) =
+        extract_route_call_info(call_node, ctx.content, ctx.grammar_tag)
+    else {
+        return false;
+    };
+
+    // Always walk receiver chain first (e.g., `Router::new().route("/a", ...).route("/b", ...)`).
+    if let Some(fn_node) = call_node.child_by_field_name("function") {
+        let mut fc = fn_node.walk();
+        for ch in fn_node.named_children(&mut fc) {
+            if ch.kind() == "call_expression" {
+                walk_brace_ast(ch, None, in_function, ctx);
+            }
+        }
+    }
+
+    let mut emitted_inline = false;
+    let mut handler_refs: Vec<String> = Vec::new();
+    let default_method = if raw_method == "ROUTE" {
+        "ANY"
+    } else {
+        raw_method
+    };
+
+    for arg in route_args {
+        let unwrapped = unwrap_paren_expr(arg);
+        if matches!(ctx.grammar_tag, "typescript" | "tsx" | "javascript") {
+            if matches!(unwrapped.kind(), "arrow_function" | "function_expression")
+                && let Some(body_node) = unwrapped.child_by_field_name("body")
+            {
+                let route_name = format!("route:{}:{}", default_method, path);
+                push_brace_function(
+                    ctx,
+                    &route_name,
+                    &route_name,
+                    false,
+                    unwrapped.start_byte(),
+                    unwrapped.end_byte(),
+                    body_node,
+                    &[],
+                );
+                emitted_inline = true;
+                let mut bc = body_node.walk();
+                for ch in body_node.named_children(&mut bc) {
+                    walk_brace_ast(ch, None, true, ctx);
+                }
+                continue;
+            }
+        } else if ctx.grammar_tag == "go" {
+            if unwrapped.kind() == "func_literal"
+                && let Some(body_node) = unwrapped.child_by_field_name("body")
+            {
+                let route_name = format!("route:{}:{}", default_method, path);
+                push_brace_function(
+                    ctx,
+                    &route_name,
+                    &route_name,
+                    false,
+                    unwrapped.start_byte(),
+                    unwrapped.end_byte(),
+                    body_node,
+                    &[],
+                );
+                emitted_inline = true;
+                let mut bc = body_node.walk();
+                for ch in body_node.named_children(&mut bc) {
+                    walk_brace_ast(ch, None, true, ctx);
+                }
+                continue;
+            }
+        } else if ctx.grammar_tag == "rust" {
+            let mut inline_handlers = Vec::new();
+            collect_rust_inline_route_handlers(arg, default_method, ctx.content, &mut inline_handlers);
+            if !inline_handlers.is_empty() {
+                for (m, handler_node, body_node) in inline_handlers {
+                    let route_name = format!("route:{}:{}", m, path);
+                    push_brace_function(
+                        ctx,
+                        &route_name,
+                        &route_name,
+                        false,
+                        handler_node.start_byte(),
+                        handler_node.end_byte(),
+                        body_node,
+                        &[],
+                    );
+                    emitted_inline = true;
+                    let mut bc = body_node.walk();
+                    for ch in body_node.named_children(&mut bc) {
+                        walk_brace_ast(ch, None, true, ctx);
+                    }
+                }
+                continue;
+            }
+            collect_rust_route_arg_refs(arg, ctx.content, ctx.grammar_tag, &mut handler_refs, &mut Vec::new());
+            continue;
+        }
+
+        if let Some(sym) = extract_handler_ref_symbol(arg, ctx.content, ctx.grammar_tag) {
+            push_unique(&mut handler_refs, sym);
+        }
+    }
+
+    if !in_function && !emitted_inline && !handler_refs.is_empty() {
+        let route_name = format!("route:{}:{}", default_method, path);
+        push_brace_function(
+            ctx,
+            &route_name,
+            &route_name,
+            false,
+            call_node.start_byte(),
+            call_node.end_byte(),
+            call_node,
+            &handler_refs,
+        );
+    }
+
+    true
+}
+
+fn qualify_brace_name(enclosing_class: Option<&str>, raw_name: &str) -> String {
+    match enclosing_class {
+        Some(cls) if !cls.is_empty() => format!("{}.{}", cls, raw_name),
+        _ => raw_name.to_string(),
+    }
+}
+
+fn walk_brace_ast(
+    node: Node<'_>,
+    enclosing_class: Option<&str>,
+    in_function: bool,
+    ctx: &mut WalkCtx<'_>,
+) {
     let kind = node.kind();
 
     // 1. Imports / includes / using directives
@@ -899,46 +1870,171 @@ fn walk_brace_ast(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
         return;
     }
 
-    // 2. Classes / structs
+    // 2. Classes / structs / interfaces / type aliases / Rust impl blocks
     if matches!(
         kind,
-        "class_declaration" | "struct_item" | "struct_declaration" | "record_declaration"
+        "class_declaration"
+            | "abstract_class_declaration"
+            | "struct_item"
+            | "struct_declaration"
+            | "record_declaration"
     ) && let Some(name_node) = node.child_by_field_name("name")
     {
-        push_unique(&mut ctx.classes, node_text(name_node, ctx.content).to_string());
+        let cls_name = node_text(name_node, ctx.content).trim().to_string();
+        if !cls_name.is_empty() {
+            push_unique(&mut ctx.classes, cls_name.clone());
+            if kind == "struct_item" && ctx.grammar_tag == "rust" {
+                let (sig_opt, cls_uses) = extract_rust_struct_fields(node, ctx.content);
+                if let Some(sig) = sig_opt {
+                    ctx.class_signatures.insert(cls_name.clone(), sig);
+                }
+                if !cls_uses.is_empty() {
+                    ctx.class_uses
+                        .entry(cls_name.clone())
+                        .or_default()
+                        .extend(cls_uses);
+                }
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut cursor = body.walk();
+                for child in body.named_children(&mut cursor) {
+                    walk_brace_ast(child, Some(cls_name.as_str()), false, ctx);
+                }
+                return;
+            }
+        }
     } else if matches!(kind, "class_specifier" | "struct_specifier")
-        && node.child_by_field_name("body").is_some()
+        && let Some(body) = node.child_by_field_name("body")
         && let Some(name_node) = node.child_by_field_name("name")
     {
-        push_unique(&mut ctx.classes, node_text(name_node, ctx.content).to_string());
+        let cls_name = node_text(name_node, ctx.content).trim().to_string();
+        if !cls_name.is_empty() {
+            push_unique(&mut ctx.classes, cls_name.clone());
+            let mut cursor = body.walk();
+            for child in body.named_children(&mut cursor) {
+                walk_brace_ast(child, Some(cls_name.as_str()), false, ctx);
+            }
+            return;
+        }
+    } else if matches!(ctx.grammar_tag, "typescript" | "tsx")
+        && kind == "interface_declaration"
+        && let Some(name_node) = node.child_by_field_name("name")
+    {
+        let iface_name = node_text(name_node, ctx.content).trim().to_string();
+        if !iface_name.is_empty() {
+            push_unique(&mut ctx.classes, iface_name.clone());
+            if let Some(body) = node.child_by_field_name("body") {
+                let (sig_opt, cls_uses) = extract_ts_object_fields(body, ctx.content);
+                if let Some(sig) = sig_opt {
+                    ctx.class_signatures.insert(iface_name.clone(), sig);
+                }
+                if !cls_uses.is_empty() {
+                    ctx.class_uses
+                        .entry(iface_name)
+                        .or_default()
+                        .extend(cls_uses);
+                }
+            }
+        }
+        return;
+    } else if matches!(ctx.grammar_tag, "typescript" | "tsx")
+        && kind == "type_alias_declaration"
+        && let Some(name_node) = node.child_by_field_name("name")
+    {
+        let alias_name = node_text(name_node, ctx.content).trim().to_string();
+        if !alias_name.is_empty() {
+            push_unique(&mut ctx.classes, alias_name.clone());
+            if let Some(val_node) = node.child_by_field_name("value") {
+                if val_node.kind() == "object_type" {
+                    let (sig_opt, cls_uses) = extract_ts_object_fields(val_node, ctx.content);
+                    if let Some(sig) = sig_opt {
+                        ctx.class_signatures.insert(alias_name.clone(), sig);
+                    }
+                    if !cls_uses.is_empty() {
+                        ctx.class_uses
+                            .entry(alias_name)
+                            .or_default()
+                            .extend(cls_uses);
+                    }
+                } else {
+                    let mut cls_uses = Vec::new();
+                    collect_brace_type_uses(val_node, ctx.content, &mut cls_uses);
+                    let raw_ty = collapse_whitespace(node_text(val_node, ctx.content));
+                    if !raw_ty.is_empty() {
+                        ctx.class_signatures
+                            .insert(alias_name.clone(), format!("type: {}", raw_ty));
+                    }
+                    if !cls_uses.is_empty() {
+                        ctx.class_uses
+                            .entry(alias_name)
+                            .or_default()
+                            .extend(cls_uses);
+                    }
+                }
+            }
+        }
+        return;
     } else if ctx.grammar_tag == "go"
         && kind == "type_spec"
-        && node
-            .child_by_field_name("type")
-            .is_some_and(|t| t.kind() == "struct_type")
+        && let Some(ty_node) = node.child_by_field_name("type")
+        && ty_node.kind() == "struct_type"
         && let Some(name_node) = node.child_by_field_name("name")
     {
-        push_unique(&mut ctx.classes, node_text(name_node, ctx.content).to_string());
+        let struct_name = node_text(name_node, ctx.content).trim().to_string();
+        if !struct_name.is_empty() {
+            push_unique(&mut ctx.classes, struct_name.clone());
+            let (sig_opt, cls_uses) = extract_go_struct_fields(ty_node, ctx.content);
+            if let Some(sig) = sig_opt {
+                ctx.class_signatures.insert(struct_name.clone(), sig);
+            }
+            if !cls_uses.is_empty() {
+                ctx.class_uses
+                    .entry(struct_name)
+                    .or_default()
+                    .extend(cls_uses);
+            }
+        }
+        return;
+    } else if ctx.grammar_tag == "rust" && kind == "impl_item" {
+        let impl_cls = node
+            .child_by_field_name("type")
+            .and_then(|t| extract_rust_impl_type_name(t, ctx.content));
+        if let Some(body) = node.child_by_field_name("body") {
+            let mut cursor = body.walk();
+            for child in body.named_children(&mut cursor) {
+                walk_brace_ast(child, impl_cls.as_deref(), false, ctx);
+            }
+            return;
+        }
     }
 
-    // 3. Functions & methods with bodies (prototypes without `body` are ignored automatically)
+    // 3. Functions, methods, and route callbacks
     match kind {
+        "call_expression" if matches!(ctx.grammar_tag, "typescript" | "tsx" | "javascript" | "go" | "rust") => {
+            if handle_route_call_node(node, in_function, ctx) {
+                return;
+            }
+        }
         "function_item" => {
             if let (Some(name_node), Some(body_node)) = (
                 node.child_by_field_name("name"),
                 node.child_by_field_name("body"),
             ) {
-                let fn_name = node_text(name_node, ctx.content).to_string();
+                let raw_name = node_text(name_node, ctx.content).trim();
+                let qual_name = qualify_brace_name(enclosing_class, raw_name);
                 push_brace_function(
                     ctx,
-                    &fn_name,
+                    raw_name,
+                    &qual_name,
+                    false,
                     node.start_byte(),
                     node.end_byte(),
                     body_node,
+                    &[],
                 );
                 let mut cursor = body_node.walk();
                 for child in body_node.named_children(&mut cursor) {
-                    walk_brace_ast(child, ctx);
+                    walk_brace_ast(child, None, true, ctx);
                 }
                 return;
             }
@@ -953,11 +2049,21 @@ fn walk_brace_ast(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
                 } else {
                     node.start_byte()
                 };
-                let fn_name = node_text(name_node, ctx.content).to_string();
-                push_brace_function(ctx, &fn_name, start_byte, node.end_byte(), body_node);
+                let raw_name = node_text(name_node, ctx.content).trim();
+                let qual_name = qualify_brace_name(enclosing_class, raw_name);
+                push_brace_function(
+                    ctx,
+                    raw_name,
+                    &qual_name,
+                    false,
+                    start_byte,
+                    node.end_byte(),
+                    body_node,
+                    &[],
+                );
                 let mut cursor = body_node.walk();
                 for child in body_node.named_children(&mut cursor) {
-                    walk_brace_ast(child, ctx);
+                    walk_brace_ast(child, None, true, ctx);
                 }
                 return;
             }
@@ -967,19 +2073,63 @@ fn walk_brace_ast(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
                 node.child_by_field_name("name"),
                 node.child_by_field_name("body"),
             ) {
-                let fn_name = node_text(name_node, ctx.content).to_string();
+                let raw_name = node_text(name_node, ctx.content).trim();
+                let go_recv_cls = if ctx.grammar_tag == "go" && kind == "method_declaration" {
+                    node.child_by_field_name("receiver")
+                        .and_then(|r| extract_go_receiver_type_name(r, ctx.content))
+                } else {
+                    None
+                };
+                let eff_cls = go_recv_cls.as_deref().or(enclosing_class);
+                let qual_name = qualify_brace_name(eff_cls, raw_name);
+                let allow_ctor = eff_cls.is_some();
                 push_brace_function(
                     ctx,
-                    &fn_name,
+                    raw_name,
+                    &qual_name,
+                    allow_ctor,
                     node.start_byte(),
                     node.end_byte(),
                     body_node,
+                    &[],
                 );
                 let mut cursor = body_node.walk();
                 for child in body_node.named_children(&mut cursor) {
-                    walk_brace_ast(child, ctx);
+                    walk_brace_ast(child, None, true, ctx);
                 }
                 return;
+            }
+        }
+        "public_field_definition" | "field_definition"
+            if matches!(ctx.grammar_tag, "typescript" | "tsx" | "javascript")
+                && enclosing_class.is_some() =>
+        {
+            if let (Some(name_node), Some(val_node)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("value"),
+            ) {
+                let unwrapped = unwrap_paren_expr(val_node);
+                if matches!(unwrapped.kind(), "arrow_function" | "function_expression")
+                    && let Some(body_node) = unwrapped.child_by_field_name("body")
+                {
+                    let raw_name = node_text(name_node, ctx.content).trim();
+                    let qual_name = qualify_brace_name(enclosing_class, raw_name);
+                    push_brace_function(
+                        ctx,
+                        raw_name,
+                        &qual_name,
+                        false,
+                        node.start_byte(),
+                        node.end_byte(),
+                        body_node,
+                        &[],
+                    );
+                    let mut cursor = body_node.walk();
+                    for child in body_node.named_children(&mut cursor) {
+                        walk_brace_ast(child, None, true, ctx);
+                    }
+                    return;
+                }
             }
         }
         "variable_declarator" if matches!(ctx.grammar_tag, "typescript" | "tsx" | "javascript") => {
@@ -1000,11 +2150,21 @@ fn walk_brace_ast(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
                                 && p.named_child_count() <= 1
                         })
                         .map_or_else(|| node.end_byte(), |p| p.end_byte());
-                    let fn_name = node_text(name_node, ctx.content).to_string();
-                    push_brace_function(ctx, &fn_name, start_byte, end_byte, body_node);
+                    let raw_name = node_text(name_node, ctx.content).trim();
+                    let qual_name = qualify_brace_name(enclosing_class, raw_name);
+                    push_brace_function(
+                        ctx,
+                        raw_name,
+                        &qual_name,
+                        false,
+                        start_byte,
+                        end_byte,
+                        body_node,
+                        &[],
+                    );
                     let mut cursor = body_node.walk();
                     for child in body_node.named_children(&mut cursor) {
-                        walk_brace_ast(child, ctx);
+                        walk_brace_ast(child, None, true, ctx);
                     }
                     return;
                 }
@@ -1014,19 +2174,23 @@ fn walk_brace_ast(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
             if let (Some(decl_node), Some(body_node)) = (
                 node.child_by_field_name("declarator"),
                 node.child_by_field_name("body"),
-            ) && let Some(fn_name) = extract_cpp_fn_name(decl_node, ctx.content)
+            ) && let Some((scope_cls, raw_name)) = extract_cpp_fn_name(decl_node, ctx.content)
             {
-                let owned_name = fn_name.to_string();
+                let eff_cls = enclosing_class.or(scope_cls.as_deref());
+                let qual_name = qualify_brace_name(eff_cls, &raw_name);
                 push_brace_function(
                     ctx,
-                    &owned_name,
+                    &raw_name,
+                    &qual_name,
+                    false,
                     node.start_byte(),
                     node.end_byte(),
                     body_node,
+                    &[],
                 );
                 let mut cursor = body_node.walk();
                 for child in body_node.named_children(&mut cursor) {
-                    walk_brace_ast(child, ctx);
+                    walk_brace_ast(child, None, true, ctx);
                 }
                 return;
             }
@@ -1036,7 +2200,7 @@ fn walk_brace_ast(node: Node<'_>, ctx: &mut WalkCtx<'_>) {
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        walk_brace_ast(child, ctx);
+        walk_brace_ast(child, enclosing_class, in_function, ctx);
     }
 }
 
@@ -1061,13 +2225,15 @@ pub fn parse_file_with_treesitter(
         file_lang: lang,
         imports: Vec::new(),
         classes: Vec::new(),
+        class_signatures: HashMap::new(),
+        class_uses: HashMap::new(),
         functions: Vec::new(),
     };
 
     if grammar_tag == "python" {
         walk_python_ast(tree.root_node(), None, &mut ctx);
     } else {
-        walk_brace_ast(tree.root_node(), &mut ctx);
+        walk_brace_ast(tree.root_node(), None, false, &mut ctx);
     }
 
     Some(ParsedFileSummary {
@@ -1075,6 +2241,8 @@ pub fn parse_file_with_treesitter(
         language: lang.to_string(),
         imports: ctx.imports,
         classes: ctx.classes,
+        class_signatures: ctx.class_signatures,
+        class_uses: ctx.class_uses,
         functions: ctx.functions,
     })
 }
@@ -1212,4 +2380,167 @@ pub fn build_ast_masked_byte_flags(
     let mut flags = vec![false; content.len()];
     mark_non_executable_ast_nodes(tree.root_node(), &mut flags);
     Some(flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_python_decorators_async_return_depends_and_pydantic_fields() {
+        let py = r#"from fastapi import APIRouter, Depends
+from pydantic import BaseModel
+
+class ItemOut(BaseModel):
+    id: int
+    owner: UserRef
+    price: float = 0.0
+
+router = APIRouter()
+
+@router.post("/items", response_model=ItemOut)
+async def create_item(
+    payload: ItemIn,
+    db: Session = Depends(get_db),
+) -> ItemOut:
+    """Create item."""
+    return save_item(db, payload)
+"#;
+        let parsed = parse_file_with_treesitter(py, "src/api.py", "python").expect("parse");
+        assert!(parsed.classes.contains(&"ItemOut".to_string()));
+        assert_eq!(
+            parsed.class_signatures.get("ItemOut").map(String::as_str),
+            Some("fields: id: int, owner: UserRef, price: float")
+        );
+        assert!(
+            parsed
+                .class_uses
+                .get("ItemOut")
+                .is_some_and(|u| u.contains(&"UserRef".to_string()))
+        );
+
+        let fn_span = parsed
+            .functions
+            .iter()
+            .find(|f| f.name == "create_item")
+            .expect("create_item");
+        assert_eq!(fn_span.start, 12, "start_line must stay at async def");
+        assert_eq!(
+            fn_span.signature,
+            "async def create_item(payload: ItemIn, db: Session = Depends(get_db),) -> ItemOut"
+        );
+        assert!(fn_span.calls.contains(&"router.post".to_string()), "{:?}", fn_span.calls);
+        assert!(fn_span.calls.contains(&"Depends".to_string()), "{:?}", fn_span.calls);
+        assert!(fn_span.calls.contains(&"get_db".to_string()), "{:?}", fn_span.calls);
+        assert!(fn_span.calls.contains(&"save_item".to_string()), "{:?}", fn_span.calls);
+        assert!(fn_span.uses.contains(&"ItemIn".to_string()), "{:?}", fn_span.uses);
+        assert!(fn_span.uses.contains(&"Session".to_string()), "{:?}", fn_span.uses);
+        assert!(fn_span.uses.contains(&"ItemOut".to_string()), "{:?}", fn_span.uses);
+    }
+
+    #[test]
+    fn test_brace_class_methods_constructor_routes_and_schemas() {
+        let ts = r#"export interface OrderSpec {
+    id: string;
+    total: number;
+}
+
+export type OrderAlias = {
+    code: string;
+};
+
+export class OrderService {
+    constructor(repo: Repo) {
+        initRepo(repo);
+    }
+    place(qty: number): number {
+        return compute(qty);
+    }
+}
+
+app.get("/orders", (req, res) => {
+    return listOrders(req);
+});
+"#;
+        let parsed_ts = parse_file_with_treesitter(ts, "src/orders.ts", "typescript").expect("ts");
+        assert!(parsed_ts.classes.contains(&"OrderSpec".to_string()));
+        assert!(parsed_ts.classes.contains(&"OrderAlias".to_string()));
+        assert_eq!(
+            parsed_ts.class_signatures.get("OrderSpec").map(String::as_str),
+            Some("fields: id: string, total: number")
+        );
+        assert_eq!(
+            parsed_ts.class_signatures.get("OrderAlias").map(String::as_str),
+            Some("fields: code: string")
+        );
+        let names: Vec<&str> = parsed_ts.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"OrderService.constructor"), "{:?}", names);
+        assert!(names.contains(&"OrderService.place"), "{:?}", names);
+        assert!(names.contains(&"route:GET:/orders"), "{:?}", names);
+        let route_fn = parsed_ts
+            .functions
+            .iter()
+            .find(|f| f.name == "route:GET:/orders")
+            .expect("route fn");
+        assert!(route_fn.calls.contains(&"listOrders".to_string()));
+
+        let go = r#"package api
+type User struct {
+    ID int
+    Name string
+}
+func (u *User) Rename(n string) {
+    saveUser(u)
+}
+func Register(mux *http.ServeMux) {
+    mux.HandleFunc("/users", handleUsers)
+    mux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
+        writePong(w)
+    })
+}
+"#;
+        let parsed_go = parse_file_with_treesitter(go, "api/user.go", "go").expect("go");
+        assert_eq!(
+            parsed_go.class_signatures.get("User").map(String::as_str),
+            Some("fields: ID: int, Name: string")
+        );
+        let go_names: Vec<&str> = parsed_go.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(go_names.contains(&"User.Rename"), "{:?}", go_names);
+        assert!(go_names.contains(&"route:ANY:/ping"), "{:?}", go_names);
+        let reg_fn = parsed_go
+            .functions
+            .iter()
+            .find(|f| f.name == "Register")
+            .expect("Register");
+        assert!(reg_fn.calls.contains(&"handleUsers".to_string()), "{:?}", reg_fn.calls);
+
+        let rs = r#"pub struct Account {
+    pub balance: i64,
+}
+impl Account {
+    pub fn debit(&mut self, amt: i64) {
+        audit_debit(amt);
+    }
+}
+pub fn router() -> Router {
+    Router::new()
+        .route("/accounts", get(list_accounts))
+        .route("/health", post(|| { check_health(); }))
+}
+"#;
+        let parsed_rs = parse_file_with_treesitter(rs, "src/account.rs", "rust").expect("rs");
+        assert_eq!(
+            parsed_rs.class_signatures.get("Account").map(String::as_str),
+            Some("fields: balance: i64")
+        );
+        let rs_names: Vec<&str> = parsed_rs.functions.iter().map(|f| f.name.as_str()).collect();
+        assert!(rs_names.contains(&"Account.debit"), "{:?}", rs_names);
+        assert!(rs_names.contains(&"route:POST:/health"), "{:?}", rs_names);
+        let r_fn = parsed_rs
+            .functions
+            .iter()
+            .find(|f| f.name == "router")
+            .expect("router");
+        assert!(r_fn.calls.contains(&"list_accounts".to_string()), "{:?}", r_fn.calls);
+    }
 }

@@ -2,7 +2,11 @@ use crate::ast_graph::{
     build_repo_graph_parallel, detect_language_for_ext, find_matching_function,
     module_path_from_rel, parse_source_content, read_bounded_source_file, sanitize_repo_relative_path,
 };
-use crate::config::{ProvenConfig, SessionState, normalize_rel_path, now_utc_iso8601, sha256_hex};
+use crate::config::{
+    FileLockGuard, ProvenConfig, SessionState, atomic_write_locked, current_agent_role,
+    normalize_rel_path, normalized_ast_sha256, now_utc_iso8601, proven_specs_dir,
+    read_specs_roots, sha256_hex,
+};
 use crate::models::{
     FunctionSpecContract, GraphEdge, GraphNode, ModuleSpecHeader, ParsedModuleSpec, RepoGraph,
     SpecLockEntry, SpecSnapshot,
@@ -10,9 +14,8 @@ use crate::models::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
 
@@ -83,6 +86,47 @@ pub fn snapshot_ledger_for_source(specs_dir: &str, src_rel: &str) -> String {
     let dir = normalize_rel_path(specs_dir);
     let src = normalize_rel_path(src_rel);
     format!("{}/.snapshots/{}.jsonl", dir.trim_end_matches('/'), src)
+}
+
+fn validate_src_rel(repo_path: &Path, src_rel: &str) -> Option<String> {
+    if let Some(safe) = sanitize_repo_relative_path(repo_path, src_rel) {
+        return Some(safe);
+    }
+    let trimmed = src_rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        if let Ok(stripped) = p.strip_prefix(repo_path) {
+            let rel = stripped.to_string_lossy().replace('\\', "/");
+            return sanitize_repo_relative_path(repo_path, &rel);
+        }
+        if let (Ok(canon_repo), Ok(canon_p)) = (repo_path.canonicalize(), p.canonicalize())
+            && let Ok(stripped) = canon_p.strip_prefix(&canon_repo)
+        {
+            let rel = stripped.to_string_lossy().replace('\\', "/");
+            return sanitize_repo_relative_path(repo_path, &rel);
+        }
+    }
+    None
+}
+
+fn abs_spec_path_in_root(specs_root: &Path, safe_src: &str) -> PathBuf {
+    specs_root.join(format!("{}.spec.md", safe_src))
+}
+
+fn abs_snapshot_path_in_root(specs_root: &Path, safe_src: &str) -> PathBuf {
+    specs_root
+        .join(".snapshots")
+        .join(format!("{}.jsonl", safe_src))
+}
+
+fn display_spec_path(repo_path: &Path, abs_path: &Path) -> String {
+    if let Ok(rel) = abs_path.strip_prefix(repo_path) {
+        return normalize_rel_path(&rel.to_string_lossy());
+    }
+    abs_path.to_string_lossy().replace('\\', "/")
 }
 
 fn clean_backticks_outer(raw: &str) -> String {
@@ -615,26 +659,41 @@ fn git_head_short(repo_path: &Path) -> Option<String> {
 }
 
 pub fn load_snapshots_for_source(repo_path: &Path, src_rel: &str) -> Vec<SpecSnapshot> {
+    let Some(safe_src) = validate_src_rel(repo_path, src_rel) else {
+        return Vec::new();
+    };
     let cfg = ProvenConfig::load(repo_path);
-    let ledger_rel = snapshot_ledger_for_source(&cfg.project.specs_dir, src_rel);
-    let Some(safe_rel) = sanitize_repo_relative_path(repo_path, &ledger_rel) else {
-        return Vec::new();
-    };
-    let abs_p = repo_path.join(safe_rel);
-    let Ok(raw) = fs::read_to_string(&abs_p) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if let Ok(snap) = serde_json::from_str::<SpecSnapshot>(t) {
-            out.push(snap);
+    for root in read_specs_roots(repo_path, &cfg) {
+        let abs_p = abs_snapshot_path_in_root(&root, &safe_src);
+        if abs_p.is_file()
+            && let Ok(raw) = fs::read_to_string(&abs_p)
+        {
+            let mut out = Vec::new();
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Ok(snap) = serde_json::from_str::<SpecSnapshot>(t) {
+                    out.push(snap);
+                }
+            }
+            return out;
         }
     }
-    out
+    Vec::new()
+}
+
+pub fn is_symbol_breaking_draft_on_disk(
+    repo_path: &Path,
+    source_file: &str,
+    symbol_id: &str,
+) -> bool {
+    let snaps = load_snapshots_for_source(repo_path, source_file);
+    snaps
+        .iter()
+        .rfind(|s| crate::skill_graph::symbols_match(&s.symbol_id, symbol_id))
+        .is_some_and(|last| last.verification_state == "BREAKING_DRAFT")
 }
 
 pub fn record_spec_snapshot(
@@ -666,17 +725,12 @@ pub fn record_spec_snapshot_with_lineage(
     superseded_from: Option<String>,
 ) -> Result<Option<SpecSnapshot>, String> {
     let cfg = ProvenConfig::load(repo_path);
-    let norm_src = normalize_rel_path(src_rel);
-    let ledger_rel = snapshot_ledger_for_source(&cfg.project.specs_dir, &norm_src);
-    let safe_rel = sanitize_repo_relative_path(repo_path, &ledger_rel)
-        .ok_or_else(|| format!("Unsafe snapshot ledger path: {}", ledger_rel))?;
-    let abs_ledger = repo_path.join(&safe_rel);
-    if let Some(parent) = abs_ledger.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create snapshot directory: {}", e))?;
-    }
+    let safe_src = validate_src_rel(repo_path, src_rel)
+        .ok_or_else(|| format!("Unsafe snapshot source path: {}", src_rel))?;
+    let abs_ledger = abs_snapshot_path_in_root(&proven_specs_dir(repo_path, &cfg), &safe_src);
 
-    let existing = load_snapshots_for_source(repo_path, &norm_src);
+    let _lock = FileLockGuard::acquire(repo_path, ".spec_snapshots.lock");
+    let existing = load_snapshots_for_source(repo_path, &safe_src);
     let symbol_id = if contract.symbol.starts_with("FUNC:") {
         contract.symbol.clone()
     } else {
@@ -703,7 +757,7 @@ pub fn record_spec_snapshot_with_lineage(
         snapshot_id: format!("v{}-{}", rev, short_hash),
         rev,
         symbol_id,
-        source_file: norm_src,
+        source_file: safe_src,
         spec_sha256: spec_sha,
         ast_sha256,
         timestamp_utc: now_utc_iso8601(),
@@ -716,18 +770,30 @@ pub fn record_spec_snapshot_with_lineage(
 
     let line = serde_json::to_string(&snap)
         .map_err(|e| format!("Failed to serialize snapshot JSONL: {}", e))?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&abs_ledger)
-        .map_err(|e| format!("Failed to open snapshot ledger: {}", e))?;
-    writeln!(file, "{}", line).map_err(|e| format!("Failed to write snapshot entry: {}", e))?;
+    let mut content = if abs_ledger.is_file() {
+        fs::read_to_string(&abs_ledger).unwrap_or_default()
+    } else {
+        let mut seeded = String::new();
+        for old in &existing {
+            if let Ok(old_line) = serde_json::to_string(old) {
+                seeded.push_str(&old_line);
+                seeded.push('\n');
+            }
+        }
+        seeded
+    };
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&line);
+    content.push('\n');
+    atomic_write_locked(repo_path, ".spec_snapshots.lock", &abs_ledger, &content)?;
 
     Ok(Some(snap))
 }
 
 fn current_ast_sha_for_symbol(repo_path: &Path, src_rel: &str, short_sym: &str) -> Option<String> {
-    let safe = sanitize_repo_relative_path(repo_path, src_rel)?;
+    let safe = validate_src_rel(repo_path, src_rel)?;
     let abs = repo_path.join(&safe);
     let content = read_bounded_source_file(&abs)?;
     let ext = abs.extension().and_then(|s| s.to_str()).unwrap_or("py");
@@ -735,7 +801,7 @@ fn current_ast_sha_for_symbol(repo_path: &Path, src_rel: &str, short_sym: &str) 
     let parsed = parse_source_content(&content, &safe, lang);
     let target = format!("FUNC:{}", short_sym);
     let matched = find_matching_function(&parsed.functions, &target)?;
-    Some(sha256_hex(matched.source.as_bytes()))
+    Some(normalized_ast_sha256(&matched.source, lang))
 }
 
 /// Seals a verified snapshot after `verify-proof --mutation-check` succeeds.
@@ -758,7 +824,12 @@ pub fn seal_verified_snapshot(
     } else {
         "SILVER_VERIFIED"
     };
-    let ast_hash = sha256_hex(fn_source.as_bytes());
+    let ext = Path::new(&norm_src)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("py");
+    let lang = detect_language_for_ext(ext).unwrap_or("python");
+    let ast_hash = normalized_ast_sha256(fn_source, lang);
     let _ = record_spec_snapshot(
         repo_path,
         &norm_src,
@@ -770,12 +841,16 @@ pub fn seal_verified_snapshot(
 }
 
 pub fn load_module_spec(repo_path: &Path, src_rel: &str) -> Option<ParsedModuleSpec> {
+    let safe_src = validate_src_rel(repo_path, src_rel)?;
     let cfg = ProvenConfig::load(repo_path);
-    let spec_rel = spec_file_for_source(&cfg.project.specs_dir, src_rel);
-    let safe_spec = sanitize_repo_relative_path(repo_path, &spec_rel)?;
-    let abs_spec = repo_path.join(&safe_spec);
-    let content = read_bounded_source_file(&abs_spec)?;
-    Some(parse_spec_markdown(&content, &safe_spec, src_rel))
+    for root in read_specs_roots(repo_path, &cfg) {
+        let abs_spec = abs_spec_path_in_root(&root, &safe_src);
+        if let Some(content) = read_bounded_source_file(&abs_spec) {
+            let spec_disp = display_spec_path(repo_path, &abs_spec);
+            return Some(parse_spec_markdown(&content, &spec_disp, &safe_src));
+        }
+    }
+    None
 }
 
 pub fn find_function_spec(
@@ -799,47 +874,57 @@ pub fn find_function_spec(
 
 pub fn load_all_module_specs(repo_path: &Path) -> Vec<ParsedModuleSpec> {
     let cfg = ProvenConfig::load(repo_path);
-    let specs_root_rel = normalize_rel_path(&cfg.project.specs_dir);
-    let Some(safe_root) = sanitize_repo_relative_path(repo_path, &specs_root_rel) else {
-        return Vec::new();
-    };
-    let abs_root = repo_path.join(&safe_root);
-    if !abs_root.is_dir() {
-        return Vec::new();
-    }
-
     let mut files = Vec::new();
-    for entry in WalkDir::new(&abs_root)
-        .max_depth(12)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
-        if entry.file_type().is_file() {
-            let name = entry.file_name().to_string_lossy();
-            if name.ends_with(".spec.md") {
-                let rel = entry
-                    .path()
-                    .strip_prefix(repo_path)
-                    .unwrap_or(entry.path())
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if !rel.contains("/.snapshots/") {
-                    files.push((entry.path().to_path_buf(), rel));
+    let mut seen_sources = HashSet::new();
+
+    for abs_root in read_specs_roots(repo_path, &cfg) {
+        if !abs_root.is_dir() {
+            continue;
+        }
+        let mut root_files = Vec::new();
+        for entry in WalkDir::new(&abs_root)
+            .max_depth(12)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_file() {
+                let name = entry.file_name().to_string_lossy();
+                if name.ends_with(".spec.md") {
+                    let rel_from_root = entry
+                        .path()
+                        .strip_prefix(&abs_root)
+                        .unwrap_or(entry.path())
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if rel_from_root.starts_with(".snapshots/")
+                        || rel_from_root.contains("/.snapshots/")
+                    {
+                        continue;
+                    }
+                    let default_src = rel_from_root
+                        .strip_suffix(".spec.md")
+                        .unwrap_or(&rel_from_root)
+                        .to_string();
+                    let norm_src = normalize_rel_path(&default_src);
+                    if seen_sources.insert(norm_src.clone()) {
+                        let spec_disp = display_spec_path(repo_path, entry.path());
+                        root_files.push((entry.path().to_path_buf(), spec_disp, norm_src));
+                    }
                 }
             }
         }
+        root_files.sort_by(|a, b| a.1.cmp(&b.1));
+        files.extend(root_files);
     }
-    files.sort_by(|a, b| a.1.cmp(&b.1));
+    files.sort_by(|a, b| a.2.cmp(&b.2));
 
     let mut out = Vec::new();
-    for (abs_p, spec_rel) in files {
+    for (abs_p, spec_disp, default_src) in files {
         let Some(raw) = read_bounded_source_file(&abs_p) else {
             continue;
         };
-        let default_src = source_file_from_spec(&cfg.project.specs_dir, &spec_rel)
-            .unwrap_or_else(|| spec_rel.clone());
-        out.push(parse_spec_markdown(&raw, &spec_rel, &default_src));
+        out.push(parse_spec_markdown(&raw, &spec_disp, &default_src));
     }
     out
 }
@@ -931,25 +1016,42 @@ fn normalize_case_str(s: &str) -> String {
 }
 
 pub fn upsert_spec(repo_path: &Path, req: &UpsertSpecRequest) -> serde_json::Value {
+    if let Some(role) = current_agent_role()
+        && !matches!(role.as_str(), "architect" | "planner")
+    {
+        let msg = format!(
+            "PROVEN ROLE FIREWALL (`{}`): Only `architect` or `planner` may upsert specs (`{}`).",
+            role, req.source_file
+        );
+        crate::audit::record_audit_event(
+            repo_path,
+            "ROLE_FIREWALL_VIOLATION",
+            Some(&req.source_file),
+            Some(&req.symbol),
+            &msg,
+            Some(json!({ "action": "upsert_spec", "role": role })),
+        );
+        return json!({
+            "status": "error",
+            "code": "ROLE_FIREWALL_VIOLATION",
+            "role": role,
+            "message": msg,
+        });
+    }
+
     let cfg = ProvenConfig::load(repo_path);
-    let norm_src = normalize_rel_path(&req.source_file);
-    let Some(safe_src) = sanitize_repo_relative_path(repo_path, &norm_src) else {
+    let Some(safe_src) = validate_src_rel(repo_path, &req.source_file) else {
         return json!({
             "status": "error",
             "message": format!("Unsafe repository-relative source path: {}", req.source_file),
         });
     };
 
-    let spec_rel = spec_file_for_source(&cfg.project.specs_dir, &safe_src);
-    let Some(safe_spec) = sanitize_repo_relative_path(repo_path, &spec_rel) else {
-        return json!({
-            "status": "error",
-            "message": format!("Unsafe spec path: {}", spec_rel),
-        });
-    };
+    let abs_spec = abs_spec_path_in_root(&proven_specs_dir(repo_path, &cfg), &safe_src);
+    let spec_disp = display_spec_path(repo_path, &abs_spec);
 
     let mut parsed = load_module_spec(repo_path, &safe_src).unwrap_or_else(|| ParsedModuleSpec {
-        spec_file: safe_spec.clone(),
+        spec_file: spec_disp.clone(),
         source_file: safe_src.clone(),
         header: ModuleSpecHeader {
             module_path: safe_src.clone(),
@@ -1050,36 +1152,43 @@ pub fn upsert_spec(repo_path: &Path, req: &UpsertSpecRequest) -> serde_json::Val
         .find(|f| f.symbol == short_sym)
         .cloned();
     let mut is_breaking_change = false;
+    let mut signature_changed = false;
+    let mut dropped_cases: Vec<String> = Vec::new();
     if let Some(ref old_fc) = existing_fn
         && !old_fc.is_legacy_unverified
-        && !old_fc.canonical_cases.is_empty()
     {
-        let new_norm: HashSet<String> = contract
-            .canonical_cases
-            .iter()
-            .map(|c| normalize_case_str(c))
-            .collect();
-        let dropped_cases: Vec<String> = old_fc
-            .canonical_cases
-            .iter()
-            .filter(|c| {
-                let nc = normalize_case_str(c);
-                !nc.is_empty()
-                    && nc != "Pending human specification review"
-                    && !new_norm.contains(&nc)
-            })
-            .cloned()
-            .collect();
-        if !dropped_cases.is_empty() {
-            is_breaking_change = true;
-            if !req.allow_breaking {
-                return json!({
-                    "status": "error",
-                    "code": "BREAKING_SPEC_CHANGE",
-                    "dropped_canonical_cases": dropped_cases,
-                    "message": "Existing Canonical Cases cannot be deleted or altered silently. Append new cases additively, or pass `--allow-breaking --reason \"...\"` for intentional business rule changes.",
-                });
-            }
+        if old_fc.signature.trim() != contract.signature.trim() {
+            signature_changed = true;
+        }
+        if !old_fc.canonical_cases.is_empty() {
+            let new_norm: HashSet<String> = contract
+                .canonical_cases
+                .iter()
+                .map(|c| normalize_case_str(c))
+                .collect();
+            dropped_cases = old_fc
+                .canonical_cases
+                .iter()
+                .filter(|c| {
+                    let nc = normalize_case_str(c);
+                    !nc.is_empty()
+                        && nc != "Pending human specification review"
+                        && !new_norm.contains(&nc)
+                })
+                .cloned()
+                .collect();
+        }
+    }
+    if signature_changed || !dropped_cases.is_empty() {
+        is_breaking_change = true;
+        if !req.allow_breaking {
+            return json!({
+                "status": "error",
+                "code": "BREAKING_SPEC_CHANGE",
+                "signature_changed": signature_changed,
+                "dropped_canonical_cases": dropped_cases,
+                "message": "Existing Signature or Canonical Cases cannot be deleted or altered silently. Append new cases additively, or pass `--allow-breaking --reason \"...\"` for intentional business rule changes.",
+            });
         }
     }
 
@@ -1090,19 +1199,10 @@ pub fn upsert_spec(repo_path: &Path, req: &UpsertSpecRequest) -> serde_json::Val
     }
 
     let rendered = render_module_spec_markdown(&parsed);
-    let abs_spec = repo_path.join(&safe_spec);
-    if let Some(parent) = abs_spec.parent()
-        && let Err(e) = fs::create_dir_all(parent)
-    {
+    if let Err(e) = atomic_write_locked(repo_path, ".spec_write.lock", &abs_spec, &rendered) {
         return json!({
             "status": "error",
-            "message": format!("Failed to create spec directory: {}", e),
-        });
-    }
-    if let Err(e) = fs::write(&abs_spec, &rendered) {
-        return json!({
-            "status": "error",
-            "message": format!("Failed to write spec file '{}': {}", safe_spec, e),
+            "message": format!("Failed to write spec file '{}': {}", spec_disp, e),
         });
     }
 
@@ -1125,10 +1225,25 @@ pub fn upsert_spec(repo_path: &Path, req: &UpsertSpecRequest) -> serde_json::Val
         &reason,
     );
 
+    if snap_state == "BREAKING_DRAFT" {
+        crate::audit::record_audit_event(
+            repo_path,
+            "BREAKING_SPEC_APPROVED",
+            Some(&safe_src),
+            Some(&format!("FUNC:{}", short_sym)),
+            &reason,
+            Some(json!({
+                "signature_changed": signature_changed,
+                "dropped_canonical_cases": dropped_cases,
+                "verification_state": snap_state,
+            })),
+        );
+    }
+
     // Update Spec Lock + updated_spec_files in SessionState
     let mut state = SessionState::load(repo_path);
     SessionState::push_unique(&mut state.updated_spec_files, &safe_src);
-    if req.allow_breaking {
+    if req.allow_breaking || snap_state == "BREAKING_DRAFT" {
         SessionState::push_unique(
             &mut state.breaking_approved_targets,
             &format!("{}::FUNC:{}", safe_src, short_sym),
@@ -1153,7 +1268,7 @@ pub fn upsert_spec(repo_path: &Path, req: &UpsertSpecRequest) -> serde_json::Val
     match snap_res {
         Ok(Some(snap)) => json!({
             "status": "success",
-            "spec_file": safe_spec,
+            "spec_file": spec_disp,
             "source_file": safe_src,
             "symbol": format!("FUNC:{}", short_sym),
             "snapshot": snap,
@@ -1161,7 +1276,7 @@ pub fn upsert_spec(repo_path: &Path, req: &UpsertSpecRequest) -> serde_json::Val
         }),
         Ok(None) => json!({
             "status": "success",
-            "spec_file": safe_spec,
+            "spec_file": spec_disp,
             "source_file": safe_src,
             "symbol": format!("FUNC:{}", short_sym),
             "snapshot": null,
@@ -1170,7 +1285,7 @@ pub fn upsert_spec(repo_path: &Path, req: &UpsertSpecRequest) -> serde_json::Val
         }),
         Err(e) => json!({
             "status": "error",
-            "spec_file": safe_spec,
+            "spec_file": spec_disp,
             "message": e,
         }),
     }
@@ -1202,7 +1317,19 @@ pub fn show_spec(repo_path: &Path, query: &str, rev: Option<usize>) -> serde_jso
     }
 
     let norm = normalize_rel_path(q);
-    let src_candidate = source_file_from_spec(&cfg.project.specs_dir, &norm).unwrap_or(norm.clone());
+    let specs_root = proven_specs_dir(repo_path, &cfg);
+    let src_from_state_specs = Path::new(q)
+        .strip_prefix(&specs_root)
+        .ok()
+        .and_then(|rel| {
+            rel.to_string_lossy()
+                .replace('\\', "/")
+                .strip_suffix(".spec.md")
+                .map(ToString::to_string)
+        });
+    let src_candidate = src_from_state_specs
+        .or_else(|| source_file_from_spec(&cfg.project.specs_dir, &norm))
+        .unwrap_or(norm.clone());
     if let Some(parsed) = load_module_spec(repo_path, &src_candidate) {
         let snaps = load_snapshots_for_source(repo_path, &parsed.source_file);
         let skills =
@@ -1389,33 +1516,42 @@ pub fn spec_history(repo_path: &Path, query: &str) -> serde_json::Value {
     let sym_needle = q.strip_prefix("FUNC:");
     let cfg = ProvenConfig::load(repo_path);
     let mut collected = Vec::new();
-    let specs_dir_rel = normalize_rel_path(&cfg.project.specs_dir);
-    let snap_root = repo_path.join(&specs_dir_rel).join(".snapshots");
-    if snap_root.is_dir() {
-        for entry in WalkDir::new(&snap_root)
-            .max_depth(12)
-            .follow_links(false)
-            .into_iter()
-            .flatten()
-        {
-            if entry.file_type().is_file()
-                && entry.file_name().to_string_lossy().ends_with(".jsonl")
-                && let Ok(raw) = fs::read_to_string(entry.path())
+    let mut seen_snaps: HashSet<(String, String, usize, String)> = HashSet::new();
+    for root in read_specs_roots(repo_path, &cfg) {
+        let snap_root = root.join(".snapshots");
+        if snap_root.is_dir() {
+            for entry in WalkDir::new(&snap_root)
+                .max_depth(12)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
             {
-                for line in raw.lines() {
-                    if let Ok(snap) = serde_json::from_str::<SpecSnapshot>(line.trim()) {
-                        let keep = if let Some(sn) = sym_needle {
-                            let c = snap.symbol_id.strip_prefix("FUNC:").unwrap_or(&snap.symbol_id);
-                            c == sn || c.split('.').next_back() == Some(sn)
-                        } else {
-                            let nq = normalize_rel_path(q);
-                            let c = snap.symbol_id.strip_prefix("FUNC:").unwrap_or(&snap.symbol_id);
-                            snap.source_file == nq
-                                || c == q
-                                || c.split('.').next_back() == Some(q)
-                        };
-                        if keep {
-                            collected.push(snap);
+                if entry.file_type().is_file()
+                    && entry.file_name().to_string_lossy().ends_with(".jsonl")
+                    && let Ok(raw) = fs::read_to_string(entry.path())
+                {
+                    for line in raw.lines() {
+                        if let Ok(snap) = serde_json::from_str::<SpecSnapshot>(line.trim()) {
+                            let keep = if let Some(sn) = sym_needle {
+                                let c = snap.symbol_id.strip_prefix("FUNC:").unwrap_or(&snap.symbol_id);
+                                c == sn || c.split('.').next_back() == Some(sn)
+                            } else {
+                                let nq = normalize_rel_path(q);
+                                let c = snap.symbol_id.strip_prefix("FUNC:").unwrap_or(&snap.symbol_id);
+                                snap.source_file == nq
+                                    || c == q
+                                    || c.split('.').next_back() == Some(q)
+                            };
+                            if keep
+                                && seen_snaps.insert((
+                                    snap.source_file.clone(),
+                                    snap.symbol_id.clone(),
+                                    snap.rev,
+                                    snap.snapshot_id.clone(),
+                                ))
+                            {
+                                collected.push(snap);
+                            }
                         }
                     }
                 }
@@ -1502,8 +1638,7 @@ pub fn spec_diff(
 }
 
 pub fn bootstrap_spec(repo_path: &Path, src_rel_path: &str) -> serde_json::Value {
-    let norm = normalize_rel_path(src_rel_path);
-    let Some(safe_src) = sanitize_repo_relative_path(repo_path, &norm) else {
+    let Some(safe_src) = validate_src_rel(repo_path, src_rel_path) else {
         return json!({
             "status": "error",
             "message": format!("Unsafe repository-relative path: {}", src_rel_path),
@@ -1518,11 +1653,12 @@ pub fn bootstrap_spec(repo_path: &Path, src_rel_path: &str) -> serde_json::Value
     };
 
     let cfg = ProvenConfig::load(repo_path);
-    let spec_rel = spec_file_for_source(&cfg.project.specs_dir, &safe_src);
-    if repo_path.join(&spec_rel).exists() {
+    let abs_spec = abs_spec_path_in_root(&proven_specs_dir(repo_path, &cfg), &safe_src);
+    let spec_disp = display_spec_path(repo_path, &abs_spec);
+    if abs_spec.exists() || load_module_spec(repo_path, &safe_src).is_some() {
         return json!({
             "status": "success",
-            "spec_file": spec_rel,
+            "spec_file": spec_disp,
             "already_exists": true,
             "message": "Spec file already exists; preserving existing contract.",
         });
@@ -1558,7 +1694,7 @@ pub fn bootstrap_spec(repo_path: &Path, src_rel_path: &str) -> serde_json::Value
     }
 
     let parsed_mod = ParsedModuleSpec {
-        spec_file: spec_rel.clone(),
+        spec_file: spec_disp.clone(),
         source_file: safe_src.clone(),
         header: ModuleSpecHeader {
             module_path: safe_src.clone(),
@@ -1572,16 +1708,7 @@ pub fn bootstrap_spec(repo_path: &Path, src_rel_path: &str) -> serde_json::Value
     };
 
     let md = render_module_spec_markdown(&parsed_mod);
-    let abs_spec = repo_path.join(&spec_rel);
-    if let Some(parent) = abs_spec.parent()
-        && let Err(e) = fs::create_dir_all(parent)
-    {
-        return json!({
-            "status": "error",
-            "message": format!("Failed to create specs directory: {}", e),
-        });
-    }
-    if let Err(e) = fs::write(&abs_spec, md) {
+    if let Err(e) = atomic_write_locked(repo_path, ".spec_write.lock", &abs_spec, &md) {
         return json!({
             "status": "error",
             "message": format!("Failed to write bootstrapped spec: {}", e),
@@ -1590,7 +1717,7 @@ pub fn bootstrap_spec(repo_path: &Path, src_rel_path: &str) -> serde_json::Value
 
     json!({
         "status": "success",
-        "spec_file": spec_rel,
+        "spec_file": spec_disp,
         "source_file": safe_src,
         "bootstrapped_functions": parsed_mod.functions.len(),
         "is_legacy_unverified": true,
@@ -1601,8 +1728,7 @@ pub fn bootstrap_spec(repo_path: &Path, src_rel_path: &str) -> serde_json::Value
 /// `[LEGACY_UNVERIFIED]` draft contracts only for functions not yet present in `docs/specs/`,
 /// strictly preserving any existing hand-written or verified contracts untouched.
 pub fn auto_capture_gradual_spec(repo_path: &Path, src_rel_path: &str) -> Option<String> {
-    let norm = normalize_rel_path(src_rel_path);
-    let safe_src = sanitize_repo_relative_path(repo_path, &norm)?;
+    let safe_src = validate_src_rel(repo_path, src_rel_path)?;
     let abs_src = repo_path.join(&safe_src);
     let content = read_bounded_source_file(&abs_src)?;
     let ext = abs_src.extension().and_then(|s| s.to_str())?;
@@ -1623,9 +1749,10 @@ pub fn auto_capture_gradual_spec(repo_path: &Path, src_rel_path: &str) -> Option
     }
 
     let cfg = ProvenConfig::load(repo_path);
-    let spec_rel = spec_file_for_source(&cfg.project.specs_dir, &safe_src);
+    let abs_spec = abs_spec_path_in_root(&proven_specs_dir(repo_path, &cfg), &safe_src);
+    let spec_disp = display_spec_path(repo_path, &abs_spec);
     let mut parsed_mod = load_module_spec(repo_path, &safe_src).unwrap_or_else(|| ParsedModuleSpec {
-        spec_file: spec_rel.clone(),
+        spec_file: spec_disp.clone(),
         source_file: safe_src.clone(),
         header: ModuleSpecHeader {
             module_path: safe_src.clone(),
@@ -1679,7 +1806,7 @@ pub fn auto_capture_gradual_spec(repo_path: &Path, src_rel_path: &str) -> Option
             canonical_cases: Vec::new(),
             is_legacy_unverified: true,
         };
-        let fn_sha = sha256_hex(fn_span.source.as_bytes());
+        let fn_sha = normalized_ast_sha256(&fn_span.source, lang);
         parsed_mod.functions.push(draft.clone());
         newly_added.push((draft, fn_sha));
     }
@@ -1689,11 +1816,7 @@ pub fn auto_capture_gradual_spec(repo_path: &Path, src_rel_path: &str) -> Option
     }
 
     let md = render_module_spec_markdown(&parsed_mod);
-    let abs_spec = repo_path.join(&spec_rel);
-    if let Some(parent) = abs_spec.parent() {
-        fs::create_dir_all(parent).ok()?;
-    }
-    fs::write(&abs_spec, md).ok()?;
+    atomic_write_locked(repo_path, ".spec_write.lock", &abs_spec, &md).ok()?;
 
     for (draft, fn_sha) in &newly_added {
         let _ = record_spec_snapshot(
@@ -1706,7 +1829,7 @@ pub fn auto_capture_gradual_spec(repo_path: &Path, src_rel_path: &str) -> Option
         );
     }
 
-    Some(spec_rel)
+    Some(spec_disp)
 }
 
 fn extract_param_placeholders_from_sig(sig: &str) -> Vec<String> {
@@ -1774,4 +1897,72 @@ pub fn validate_specs_in_repo(repo_path: &Path, target_file: Option<&str>) -> se
         "checked_spec_files": checked,
         "errors": errors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_breaking_signature_change_and_disk_draft_lifecycle() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::write(
+            repo.join("src/calc.py"),
+            "def price(amount: int) -> int:\n    return amount * 2\n",
+        )
+        .expect("write src");
+
+        let base_req = UpsertSpecRequest {
+            source_file: "src/calc.py".to_string(),
+            symbol: "price".to_string(),
+            domain: Some("Pricing".to_string()),
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: Vec::new(),
+            signature: "def price(amount: int) -> int".to_string(),
+            intent: "Doubles amount".to_string(),
+            inputs: vec!["amount: int".to_string()],
+            returns: "int".to_string(),
+            raises: None,
+            guards: Vec::new(),
+            constants: vec!["2".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["price(5) == 10".to_string()],
+            reason: Some("Initial spec".to_string()),
+            allow_breaking: false,
+        };
+        let r1 = upsert_spec(repo, &base_req);
+        assert_eq!(r1["status"].as_str(), Some("success"));
+        assert!(!is_symbol_breaking_draft_on_disk(repo, "src/calc.py", "FUNC:price"));
+
+        // Signature change without --allow-breaking must fail with BREAKING_SPEC_CHANGE
+        let mut sig_change = base_req.clone();
+        sig_change.signature = "def price(amount: int, tax: int) -> int".to_string();
+        let r2 = upsert_spec(repo, &sig_change);
+        assert_eq!(r2["status"].as_str(), Some("error"));
+        assert_eq!(r2["code"].as_str(), Some("BREAKING_SPEC_CHANGE"));
+        assert_eq!(r2["signature_changed"].as_bool(), Some(true));
+
+        // Signature change WITH --allow-breaking --reason records BREAKING_DRAFT + audit event
+        sig_change.allow_breaking = true;
+        sig_change.reason = Some("Add tax parameter".to_string());
+        let r3 = upsert_spec(repo, &sig_change);
+        assert_eq!(r3["status"].as_str(), Some("success"));
+        assert!(is_symbol_breaking_draft_on_disk(repo, "src/calc.py", "FUNC:price"));
+
+        let events = crate::audit::read_audit_events(repo, Some("BREAKING_SPEC_APPROVED"), None, None);
+        assert_eq!(events.len(), 1);
+
+        // Sealing verified snapshot clears BREAKING_DRAFT on disk
+        seal_verified_snapshot(
+            repo,
+            "src/calc.py",
+            "price",
+            "def price(amount: int, tax: int) -> int:\n    return amount * 2 + tax",
+            "TITANIUM",
+        );
+        assert!(!is_symbol_breaking_draft_on_disk(repo, "src/calc.py", "FUNC:price"));
+    }
 }

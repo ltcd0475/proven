@@ -2,7 +2,7 @@ use crate::ast_graph::{
     is_brace_language_source, mask_brace_line, mask_python_line, resolve_source_file,
     strip_python_string_prefix, update_triple_quote_state,
 };
-use crate::config::normalize_rel_path;
+use crate::config::{FileLockGuard, atomic_write_locked, normalize_rel_path, proven_dot_dir};
 use crate::models::{AxiomEntry, LessonEntry, MetaAxiomEntry, SleepConsolidationResult};
 use crate::skill_graph::{bind_skill_with_symbol, discover_skills, inspect_skills_for_target};
 use serde_json::{Value, json};
@@ -14,23 +14,23 @@ pub struct GraphMemoryManager;
 
 impl GraphMemoryManager {
     pub fn memory_file(repo_path: &Path) -> PathBuf {
-        repo_path.join(".proven").join("memory.json")
+        proven_dot_dir(repo_path).join("memory.json")
     }
 
     pub fn axioms_json_file(repo_path: &Path) -> PathBuf {
-        repo_path.join(".proven").join("axioms.json")
+        proven_dot_dir(repo_path).join("axioms.json")
     }
 
     pub fn axioms_md_file(repo_path: &Path) -> PathBuf {
-        repo_path.join(".proven").join("axioms.md")
+        proven_dot_dir(repo_path).join("axioms.md")
     }
 
     pub fn meta_axioms_file(repo_path: &Path) -> PathBuf {
-        repo_path.join(".proven").join("meta_axioms.json")
+        proven_dot_dir(repo_path).join("meta_axioms.json")
     }
 
     pub fn memory_cls_file(repo_path: &Path) -> PathBuf {
-        repo_path.join(".proven").join("memory_cls.json")
+        proven_dot_dir(repo_path).join("memory_cls.json")
     }
 
     pub fn pin_lesson(
@@ -51,10 +51,8 @@ impl GraphMemoryManager {
         mutant_desc: &str,
         test_file: Option<&str>,
     ) -> LessonEntry {
+        let _lock = FileLockGuard::acquire(repo_path, ".memory.lock");
         let mem_path = Self::memory_file(repo_path);
-        if let Some(parent) = mem_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
 
         let clean_test = test_file
             .map(str::trim)
@@ -76,7 +74,7 @@ impl GraphMemoryManager {
                 existing.test_file = clean_test;
                 let result = existing.clone();
                 if let Ok(serialized) = serde_json::to_string_pretty(&raw_map) {
-                    let _ = fs::write(&mem_path, serialized);
+                    let _ = atomic_write_locked(repo_path, ".memory.lock", &mem_path, &serialized);
                 }
                 return result;
             }
@@ -96,7 +94,7 @@ impl GraphMemoryManager {
         entries.push(new_entry.clone());
 
         if let Ok(serialized) = serde_json::to_string_pretty(&raw_map) {
-            let _ = fs::write(&mem_path, serialized);
+            let _ = atomic_write_locked(repo_path, ".memory.lock", &mem_path, &serialized);
         }
         new_entry
     }
@@ -108,6 +106,10 @@ impl GraphMemoryManager {
         test_file: &str,
     ) {
         let mem_path = Self::memory_file(repo_path);
+        if !mem_path.is_file() {
+            return;
+        }
+        let _lock = FileLockGuard::acquire(repo_path, ".memory.lock");
         let Ok(raw) = fs::read_to_string(&mem_path) else {
             return;
         };
@@ -148,16 +150,21 @@ impl GraphMemoryManager {
         }
 
         if changed && let Ok(serialized) = serde_json::to_string_pretty(&raw_map) {
-            let _ = fs::write(&mem_path, serialized);
+            let _ = atomic_write_locked(repo_path, ".memory.lock", &mem_path, &serialized);
         }
     }
 
     pub fn get_pinned_lessons(repo_path: &Path, target_id: Option<&str>) -> Vec<LessonEntry> {
         let mem_path = Self::memory_file(repo_path);
-        let raw_map: HashMap<String, Vec<LessonEntry>> = fs::read_to_string(&mem_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let raw_map: HashMap<String, Vec<LessonEntry>> = if mem_path.is_file() {
+            let _lock = FileLockGuard::acquire(repo_path, ".memory.lock");
+            fs::read_to_string(&mem_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
 
         if let Some(tid) = target_id {
             let list = if let Some(exact) = raw_map.get(tid) {
@@ -242,11 +249,16 @@ impl GraphMemoryManager {
         meta_promote: bool,
         evolve_skills: bool,
     ) -> SleepConsolidationResult {
+        let _lock = FileLockGuard::acquire(repo_path, ".memory.lock");
         let mem_path = Self::memory_file(repo_path);
-        let mut raw_map: BTreeMap<String, Vec<LessonEntry>> = fs::read_to_string(&mem_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut raw_map: BTreeMap<String, Vec<LessonEntry>> = if mem_path.is_file() {
+            fs::read_to_string(&mem_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
 
         let total_lessons: usize = raw_map
             .values()
@@ -287,7 +299,7 @@ impl GraphMemoryManager {
         }
 
         if let Ok(serialized) = serde_json::to_string_pretty(&raw_map) {
-            let _ = fs::write(&mem_path, serialized);
+            let _ = atomic_write_locked(repo_path, ".memory.lock", &mem_path, &serialized);
         }
 
         let mut axioms = Vec::new();
@@ -424,11 +436,16 @@ impl GraphMemoryManager {
             }
         }
 
-        let proven_dir = repo_path.join(".proven");
+        let proven_dir = proven_dot_dir(repo_path);
         let _ = fs::create_dir_all(&proven_dir);
 
         if let Ok(ax_json) = serde_json::to_string_pretty(&axioms) {
-            let _ = fs::write(Self::axioms_json_file(repo_path), ax_json);
+            let _ = atomic_write_locked(
+                repo_path,
+                ".memory.lock",
+                &Self::axioms_json_file(repo_path),
+                &ax_json,
+            );
         }
 
         let mut md_lines = vec![
@@ -442,7 +459,7 @@ impl GraphMemoryManager {
             ));
         }
         let md_path = Self::axioms_md_file(repo_path);
-        let _ = fs::write(&md_path, md_lines.join("\n"));
+        let _ = atomic_write_locked(repo_path, ".memory.lock", &md_path, &md_lines.join("\n"));
 
         let promoted = if meta_promote {
             Self::promote_to_meta_axioms(repo_path).len()
@@ -527,15 +544,12 @@ impl GraphMemoryManager {
     pub fn promote_to_meta_axioms(repo_path: &Path) -> Vec<MetaAxiomEntry> {
         let meta = Self::default_meta_axioms();
         let meta_file = Self::meta_axioms_file(repo_path);
-        if let Some(parent) = meta_file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let payload = json!({ "meta_axioms": meta });
         if let Ok(s) = serde_json::to_string_pretty(&payload) {
-            let _ = fs::write(&meta_file, &s);
+            let _ = atomic_write_locked(repo_path, ".memory.lock", &meta_file, &s);
             let cls_file = Self::memory_cls_file(repo_path);
             if !cls_file.exists() {
-                let _ = fs::write(&cls_file, s);
+                let _ = atomic_write_locked(repo_path, ".memory.lock", &cls_file, &s);
             }
         }
         meta
@@ -543,6 +557,10 @@ impl GraphMemoryManager {
 
     pub fn load_meta_axioms(repo_path: &Path) -> Vec<MetaAxiomEntry> {
         for path in [Self::memory_cls_file(repo_path), Self::meta_axioms_file(repo_path)] {
+            if !path.is_file() {
+                continue;
+            }
+            let _lock = FileLockGuard::acquire(repo_path, ".memory.lock");
             if let Ok(content) = fs::read_to_string(&path)
                 && let Ok(val) = serde_json::from_str::<Value>(&content)
                     && let Some(arr) = val.get("meta_axioms")
@@ -713,16 +731,13 @@ impl GraphMemoryManager {
         });
 
         let cls_file = Self::memory_cls_file(repo_path);
-        if let Some(parent) = cls_file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(serialized) = serde_json::to_string_pretty(&cls_payload) {
-            let _ = fs::write(&cls_file, &serialized);
+            let _ = atomic_write_locked(repo_path, ".memory.lock", &cls_file, &serialized);
         }
         let meta_file = Self::meta_axioms_file(repo_path);
         if let Ok(serialized) = serde_json::to_string_pretty(&json!({ "meta_axioms": distilled_meta }))
         {
-            let _ = fs::write(&meta_file, serialized);
+            let _ = atomic_write_locked(repo_path, ".memory.lock", &meta_file, &serialized);
         }
 
         cls_payload
@@ -850,5 +865,45 @@ impl GraphMemoryManager {
             out.push_str("...");
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_memory_cls_locked_roundtrip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+
+        let lesson = GraphMemoryManager::pin_lesson_with_test(
+            repo,
+            "src/app.py::FUNC:calc",
+            "Check zero division",
+            "DIV_ZERO_OR_BOUNDARY",
+            "x / y -> x * y",
+            Some("tests/test_app.py"),
+        );
+        assert_eq!(lesson.status, "active");
+
+        let pinned = GraphMemoryManager::get_pinned_lessons(repo, Some("src/app.py::FUNC:calc"));
+        assert_eq!(pinned.len(), 1);
+
+        let consolidated = GraphMemoryManager::consolidate_axioms(repo, 1, false, true);
+        assert_eq!(consolidated.status, "success");
+        assert!(GraphMemoryManager::axioms_json_file(repo).is_file());
+        assert!(GraphMemoryManager::axioms_md_file(repo).is_file());
+        assert!(GraphMemoryManager::meta_axioms_file(repo).is_file());
+        assert!(GraphMemoryManager::memory_cls_file(repo).is_file());
+
+        GraphMemoryManager::resolve_lessons_for_verified_pair(
+            repo,
+            "src/app.py::FUNC:calc",
+            "calc",
+            "tests/test_app.py",
+        );
+        let after = GraphMemoryManager::get_pinned_lessons(repo, Some("src/app.py::FUNC:calc"));
+        assert_eq!(after[0].status, "resolved");
     }
 }

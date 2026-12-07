@@ -2,7 +2,9 @@ use crate::ast_graph::{
     detect_language_for_ext, is_noisy_dir, is_test_file_path, mask_brace_line, mask_python_line,
     parse_source_content, read_bounded_source_file, sanitize_repo_relative_path,
 };
-use crate::config::{ProvenConfig, SessionState, glob_matches, normalize_rel_path, now_utc_iso8601};
+use crate::config::{
+    ProvenConfig, SessionState, glob_matches, normalize_rel_path, now_utc_iso8601, proven_specs_dir,
+};
 use crate::models::{
     CodeBlueprint, FunctionSpan, FunctionSpecContract, SiblingArchetype, SpecLockEntry, SpecSnippet,
 };
@@ -11,7 +13,7 @@ use crate::oracle::{
     discover_target_specs,
 };
 use crate::skill_graph::inspect_skills_for_target;
-use crate::spec_manager::{load_module_spec, spec_file_for_source};
+use crate::spec_manager::load_module_spec;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -278,7 +280,11 @@ pub fn generate_blueprint(
     let cfg = ProvenConfig::load(repo_path);
     let norm_file = sanitize_repo_relative_path(repo_path, target_file)
         .unwrap_or_else(|| normalize_rel_path(target_file));
-    let spec_file = spec_file_for_source(&cfg.project.specs_dir, &norm_file);
+    let abs_spec = proven_specs_dir(repo_path, &cfg).join(format!("{}.spec.md", norm_file));
+    let spec_file = abs_spec
+        .strip_prefix(repo_path)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| abs_spec.to_string_lossy().replace('\\', "/"));
 
     let abs_target = repo_path.join(&norm_file);
     let ext = abs_target

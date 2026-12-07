@@ -2,7 +2,11 @@ use crate::ast_graph::{
     detect_language_for_ext, is_declaration_file, is_noisy_dir, is_test_file_path,
     parse_source_content, read_bounded_source_file, sanitize_repo_relative_path,
 };
-use crate::config::{ProvenConfig, SessionState, normalize_rel_path, now_utc_iso8601, sha256_hex};
+use crate::config::{
+    ProvenConfig, SessionState, atomic_write_locked, current_agent_role, normalize_rel_path,
+    normalized_ast_sha256, now_utc_iso8601, proven_specs_dir,
+};
+use regex::Regex;
 use crate::memory_cls::GraphMemoryManager;
 use crate::models::{
     DoctorIssue, DoctorReport, FunctionSpecContract, FunctionSpan, LessonEntry, ParsedModuleSpec,
@@ -85,7 +89,7 @@ fn collect_repo_functions(repo_path: &Path) -> (HashSet<String>, Vec<ScannedFnRe
             if short.starts_with("test_") {
                 continue;
             }
-            let hash = sha256_hex(span.source.as_bytes());
+            let hash = normalized_ast_sha256(&span.source, &lang);
             records.push(ScannedFnRecord {
                 rel_file: rel.clone(),
                 span,
@@ -363,6 +367,29 @@ pub fn migrate_symbol_across_graphs(
     to_ref: &str,
     reason: Option<&str>,
 ) -> serde_json::Value {
+    if let Some(role) = current_agent_role()
+        && !matches!(role.as_str(), "architect" | "planner")
+    {
+        let msg = format!(
+            "PROVEN ROLE FIREWALL (`{}`): Only `architect` or `planner` may run `doctor migrate` (`{}` -> `{}`).",
+            role, from_ref, to_ref
+        );
+        crate::audit::record_audit_event(
+            repo_path,
+            "ROLE_FIREWALL_VIOLATION",
+            None,
+            Some(from_ref),
+            &msg,
+            Some(json!({ "action": "doctor_migrate", "role": role, "from": from_ref, "to": to_ref })),
+        );
+        return json!({
+            "status": "error",
+            "code": "ROLE_FIREWALL_VIOLATION",
+            "role": role,
+            "message": msg,
+        });
+    }
+
     let Some((old_file, old_sym)) = parse_symbol_ref(from_ref, None) else {
         return json!({
             "status": "error",
@@ -383,6 +410,7 @@ pub fn migrate_symbol_across_graphs(
     };
 
     let cfg = ProvenConfig::load(repo_path);
+    let specs_root = proven_specs_dir(repo_path, &cfg);
     let rsn = reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -401,9 +429,11 @@ pub fn migrate_symbol_across_graphs(
             .functions
             .into_iter()
             .find(|f| symbols_match(&f.name, &new_sym))
-            .map(|f| f.source)
+            .map(|f| (f.source, lang.to_string()))
     });
-    let new_ast_hash = new_fn_source.as_ref().map(|s| sha256_hex(s.as_bytes()));
+    let new_ast_hash = new_fn_source
+        .as_ref()
+        .map(|(s, lang)| normalized_ast_sha256(s, lang));
 
     // 1. Migrate Spec & Snapshots
     let mut migrated_spec = false;
@@ -421,27 +451,32 @@ pub fn migrate_symbol_across_graphs(
             moved.signature = moved.signature.replacen(old_short, new_short, 1);
         }
 
+        let old_spec_abs = specs_root.join(format!("{}.spec.md", safe_old_file));
         if safe_old_file == safe_new_file {
             if let Some(slot) = old_spec.functions.iter_mut().find(|f| f.symbol == new_sym) {
                 *slot = moved.clone();
             } else {
                 old_spec.functions.push(moved.clone());
             }
-            let old_spec_abs =
-                repo_path.join(spec_file_for_source(&cfg.project.specs_dir, &safe_old_file));
-            if let Some(p) = old_spec_abs.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            let _ = fs::write(&old_spec_abs, render_module_spec_markdown(&old_spec));
+            let _ = atomic_write_locked(
+                repo_path,
+                ".spec_write.lock",
+                &old_spec_abs,
+                &render_module_spec_markdown(&old_spec),
+            );
         } else {
-            let old_spec_abs =
-                repo_path.join(spec_file_for_source(&cfg.project.specs_dir, &safe_old_file));
             if old_spec.functions.is_empty() {
                 let _ = fs::remove_file(&old_spec_abs);
             } else {
-                let _ = fs::write(&old_spec_abs, render_module_spec_markdown(&old_spec));
+                let _ = atomic_write_locked(
+                    repo_path,
+                    ".spec_write.lock",
+                    &old_spec_abs,
+                    &render_module_spec_markdown(&old_spec),
+                );
             }
 
+            let new_spec_abs = specs_root.join(format!("{}.spec.md", safe_new_file));
             let mut dest_spec =
                 load_module_spec(repo_path, &safe_new_file).unwrap_or_else(|| {
                     let mut cloned_header = old_spec.header.clone();
@@ -459,11 +494,12 @@ pub fn migrate_symbol_across_graphs(
             } else {
                 dest_spec.functions.push(moved.clone());
             }
-            let new_spec_abs = repo_path.join(&dest_spec.spec_file);
-            if let Some(p) = new_spec_abs.parent() {
-                let _ = fs::create_dir_all(p);
-            }
-            let _ = fs::write(&new_spec_abs, render_module_spec_markdown(&dest_spec));
+            let _ = atomic_write_locked(
+                repo_path,
+                ".spec_write.lock",
+                &new_spec_abs,
+                &render_module_spec_markdown(&dest_spec),
+            );
         }
 
         let _ = record_spec_snapshot_with_lineage(
@@ -574,7 +610,7 @@ pub fn migrate_symbol_across_graphs(
                 .or_default()
                 .extend(moved_entries);
             if let Ok(serialized) = serde_json::to_string_pretty(&map) {
-                let _ = fs::write(&mem_path, serialized);
+                let _ = atomic_write_locked(repo_path, ".memory.lock", &mem_path, &serialized);
             }
         }
     }
@@ -596,6 +632,29 @@ pub fn archive_symbol_across_graphs(
     target_ref: &str,
     reason: Option<&str>,
 ) -> serde_json::Value {
+    if let Some(role) = current_agent_role()
+        && !matches!(role.as_str(), "architect" | "planner")
+    {
+        let msg = format!(
+            "PROVEN ROLE FIREWALL (`{}`): Only `architect` or `planner` may run `doctor archive` (`{}`).",
+            role, target_ref
+        );
+        crate::audit::record_audit_event(
+            repo_path,
+            "ROLE_FIREWALL_VIOLATION",
+            None,
+            Some(target_ref),
+            &msg,
+            Some(json!({ "action": "doctor_archive", "role": role, "target": target_ref })),
+        );
+        return json!({
+            "status": "error",
+            "code": "ROLE_FIREWALL_VIOLATION",
+            "role": role,
+            "message": msg,
+        });
+    }
+
     let norm_raw = target_ref.trim();
     let (file_part, sym_opt) = if let Some((f, s)) = parse_symbol_ref(norm_raw, None) {
         (f, Some(s))
@@ -613,6 +672,7 @@ pub fn archive_symbol_across_graphs(
     };
 
     let cfg = ProvenConfig::load(repo_path);
+    let specs_root = proven_specs_dir(repo_path, &cfg);
     let rsn = reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -644,11 +704,16 @@ pub fn archive_symbol_across_graphs(
             }
         }
         mod_spec.functions = kept;
-        let spec_abs = repo_path.join(spec_file_for_source(&cfg.project.specs_dir, &safe_file));
+        let spec_abs = specs_root.join(format!("{}.spec.md", safe_file));
         if mod_spec.functions.is_empty() {
             let _ = fs::remove_file(&spec_abs);
         } else {
-            let _ = fs::write(&spec_abs, render_module_spec_markdown(&mod_spec));
+            let _ = atomic_write_locked(
+                repo_path,
+                ".spec_write.lock",
+                &spec_abs,
+                &render_module_spec_markdown(&mod_spec),
+            );
         }
     }
 
@@ -728,7 +793,7 @@ pub fn archive_symbol_across_graphs(
         if archived_lessons > 0
             && let Ok(serialized) = serde_json::to_string_pretty(&map)
         {
-            let _ = fs::write(&mem_path, serialized);
+            let _ = atomic_write_locked(repo_path, ".memory.lock", &mem_path, &serialized);
         }
     }
 
@@ -744,7 +809,11 @@ pub fn archive_symbol_across_graphs(
 }
 
 pub fn run_doctor(repo_path: &Path, fix: bool) -> DoctorReport {
-    run_doctor_with_roots(repo_path, fix, None)
+    run_doctor_with_options(repo_path, fix, false)
+}
+
+pub fn run_doctor_with_options(repo_path: &Path, fix: bool, container: bool) -> DoctorReport {
+    run_doctor_with_roots_and_options(repo_path, fix, None, container)
 }
 
 pub fn run_doctor_with_roots(
@@ -752,8 +821,31 @@ pub fn run_doctor_with_roots(
     fix: bool,
     global_roots: Option<&[PathBuf]>,
 ) -> DoctorReport {
+    run_doctor_with_roots_and_options(repo_path, fix, global_roots, false)
+}
+
+pub fn run_doctor_with_roots_and_options(
+    repo_path: &Path,
+    fix: bool,
+    global_roots: Option<&[PathBuf]>,
+    container: bool,
+) -> DoctorReport {
     let mut issues: Vec<DoctorIssue> = Vec::new();
     let mut fixed_count = 0usize;
+
+    let (_cfg, toml_warn) = ProvenConfig::load_with_warning(repo_path);
+    if let Some(warn) = toml_warn {
+        issues.push(DoctorIssue {
+            code: "INVALID_PROVEN_TOML".to_string(),
+            severity: "warning".to_string(),
+            target: "proven.toml".to_string(),
+            message: warn,
+            excerpt: None,
+            suggested_fix: Some(
+                "Fix TOML syntax errors in `proven.toml` and re-run `proven doctor`.".to_string(),
+            ),
+        });
+    }
 
     let (mut existing_files, mut scanned_fns) = collect_repo_functions(repo_path);
     let mut specs = load_all_module_specs(repo_path);
@@ -1141,6 +1233,12 @@ pub fn run_doctor_with_roots(
         }
     }
 
+    // 6. Container / Production Health Checks (auto-enabled when Dockerfile exists at depth <= 2 or container=true)
+    let dockerfiles = find_dockerfiles(repo_path);
+    if container || !dockerfiles.is_empty() {
+        audit_container_and_production_health(repo_path, &dockerfiles, &mut issues);
+    }
+
     let error_count = issues.iter().filter(|i| i.severity == "error").count();
     let warning_count = issues.iter().filter(|i| i.severity == "warning").count();
 
@@ -1154,5 +1252,543 @@ pub fn run_doctor_with_roots(
         warning_count,
         fixed_count,
         issues,
+    }
+}
+
+fn find_dockerfiles(repo_path: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    let walker = WalkDir::new(repo_path)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.file_type().is_dir() {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                let rel = e
+                    .path()
+                    .strip_prefix(repo_path)
+                    .unwrap_or(e.path())
+                    .to_string_lossy();
+                return !is_noisy_dir(&name, &rel);
+            }
+            true
+        });
+    for entry in walker.flatten() {
+        if entry.file_type().is_file() {
+            let fname = entry.file_name().to_string_lossy();
+            if fname == "Dockerfile" || fname.starts_with("Dockerfile.") {
+                let rel = entry
+                    .path()
+                    .strip_prefix(repo_path)
+                    .unwrap_or(entry.path())
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                found.push((entry.path().to_path_buf(), rel));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    found
+}
+
+fn is_comment_line_for_scan(trimmed: &str, is_python_or_hash: bool) -> bool {
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_python_or_hash {
+        trimmed.starts_with('#')
+    } else {
+        trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*')
+    }
+}
+
+fn looks_like_placeholder_secret(token: &str, full_line: &str) -> bool {
+    let tok_l = token.to_ascii_lowercase();
+    let line_l = full_line.to_ascii_lowercase();
+    let markers = [
+        "placeholder",
+        "example",
+        "your_",
+        "your-",
+        "yourkey",
+        "dummy",
+        "sample",
+        "fake",
+        "mock",
+        "changeme",
+        "replace_me",
+        "redacted",
+        "xxxx",
+        "<token>",
+        "<api_key>",
+        "<secret>",
+        "your_api_key",
+        "your-api-key",
+    ];
+    if markers.iter().any(|m| tok_l.contains(m) || line_l.contains(m)) {
+        return true;
+    }
+    let body = tok_l
+        .strip_prefix("sk-")
+        .or_else(|| tok_l.strip_prefix("ghp_"))
+        .or_else(|| tok_l.strip_prefix("akia"))
+        .or_else(|| tok_l.strip_prefix("bearer "))
+        .unwrap_or(&tok_l)
+        .trim();
+    if let Some(first) = body.chars().next()
+        && body.chars().all(|c| c == first)
+    {
+        return true;
+    }
+    false
+}
+
+fn redact_secret_excerpt(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() <= 10 {
+        return "***".to_string();
+    }
+    let prefix: String = chars.iter().take(6).collect();
+    let suffix: String = chars[chars.len().saturating_sub(4)..].iter().collect();
+    format!("{}...{}", prefix, suffix)
+}
+
+fn file_looks_up_port_env(content: &str) -> bool {
+    let lower = content.to_ascii_lowercase();
+    [
+        "os.environ",
+        "os.getenv",
+        "process.env.port",
+        "process.env[\"port\"]",
+        "process.env['port']",
+        "std::env::var(\"port\")",
+        "os.getenv(\"port\")",
+        "system.getenv(\"port\")",
+        "environment.getenvironmentvariable(\"port\")",
+        "env::var(\"port\")",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
+fn audit_container_and_production_health(
+    repo_path: &Path,
+    dockerfiles: &[(PathBuf, String)],
+    issues: &mut Vec<DoctorIssue>,
+) {
+    let mut exposed_ports: HashSet<u16> = HashSet::new();
+
+    let Ok(expose_re) = Regex::new(r"(?i)^\s*EXPOSE\s+(\d+)") else {
+        return;
+    };
+    let Ok(env_port_re) = Regex::new(r"(?i)^\s*ENV\s+PORT\s*[=\s]\s*(\d+)") else {
+        return;
+    };
+    let Ok(cli_port_re) =
+        Regex::new(r#"(?i)(?:--port(?:\s+|=|["']\s*,\s*["'])|-p(?:\s+|=|["']\s*,\s*["'])|\bPORT=)(\d{2,5})\b"#)
+    else {
+        return;
+    };
+    let Ok(docker_localhost_re) = Regex::new(
+        r#"(?i)(?:--host(?:\s+|=|["']\s*,\s*["'])|-b(?:\s+|=|["']\s*,\s*["'])|--bind(?:\s+|=|["']\s*,\s*["'])|\bHOST\s*=\s*)["']?(127\.0\.0\.1|localhost)["']?"#,
+    ) else {
+        return;
+    };
+
+    // 1. Inspect Dockerfiles
+    for (df_abs, df_rel) in dockerfiles {
+        let Some(raw) = read_bounded_source_file(df_abs) else {
+            continue;
+        };
+        let mut df_exposed = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.is_empty() {
+                continue;
+            }
+            for cap in expose_re.captures_iter(trimmed) {
+                if let Some(p) = cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok()) {
+                    exposed_ports.insert(p);
+                    df_exposed.push(p);
+                }
+            }
+        }
+
+        for (idx, line) in raw.lines().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.is_empty() {
+                continue;
+            }
+
+            if let Some(cap) = docker_localhost_re.captures(trimmed) {
+                let host = cap.get(1).map(|m| m.as_str()).unwrap_or("localhost");
+                issues.push(DoctorIssue {
+                    code: "CONTAINER_LOCALHOST_BIND".to_string(),
+                    severity: "error".to_string(),
+                    target: format!("{}:{}", df_rel, line_no),
+                    message: format!(
+                        "`{}:{}` binds container server to `{}` instead of `0.0.0.0`, making it unreachable outside the container.",
+                        df_rel, line_no, host
+                    ),
+                    excerpt: Some(trimmed.to_string()),
+                    suggested_fix: Some("Bind server host to `0.0.0.0` in Dockerfile.".to_string()),
+                });
+            }
+
+            if !df_exposed.is_empty() {
+                if let Some(cap) = env_port_re.captures(trimmed)
+                    && let Some(env_port) = cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok())
+                    && !df_exposed.contains(&env_port)
+                {
+                    issues.push(DoctorIssue {
+                        code: "CONTAINER_PORT_MISMATCH".to_string(),
+                        severity: "error".to_string(),
+                        target: format!("{}:{}", df_rel, line_no),
+                        message: format!(
+                            "`{}:{}` sets `ENV PORT={}` which conflicts with `EXPOSE {:?}`.",
+                            df_rel, line_no, env_port, df_exposed
+                        ),
+                        excerpt: Some(trimmed.to_string()),
+                        suggested_fix: Some(format!(
+                            "Align `EXPOSE` and `ENV PORT` to the same port (e.g. {}).",
+                            df_exposed[0]
+                        )),
+                    });
+                }
+
+                if (trimmed.to_ascii_uppercase().starts_with("CMD")
+                    || trimmed.to_ascii_uppercase().starts_with("ENTRYPOINT")
+                    || trimmed.to_ascii_uppercase().starts_with("RUN"))
+                    && !trimmed.contains("$PORT")
+                    && !trimmed.contains("${PORT")
+                {
+                    for cap in cli_port_re.captures_iter(trimmed) {
+                        if let Some(cmd_port) =
+                            cap.get(1).and_then(|m| m.as_str().parse::<u16>().ok())
+                            && !df_exposed.contains(&cmd_port)
+                        {
+                            issues.push(DoctorIssue {
+                                code: "CONTAINER_PORT_MISMATCH".to_string(),
+                                severity: "error".to_string(),
+                                target: format!("{}:{}", df_rel, line_no),
+                                message: format!(
+                                    "`{}:{}` launches server on port `{}` which conflicts with `EXPOSE {:?}`.",
+                                    df_rel, line_no, cmd_port, df_exposed
+                                ),
+                                excerpt: Some(trimmed.to_string()),
+                                suggested_fix: Some(format!(
+                                    "Use `--port ${{PORT:-{}}}` or match `EXPOSE {}`.",
+                                    df_exposed[0], df_exposed[0]
+                                )),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Compile regexes for source/template/config scanning
+    let (
+        Ok(server_call_re),
+        Ok(localhost_arg_re),
+        Ok(code_port_re),
+        Ok(cdn_domain_re),
+        Ok(cdn_tag_re),
+        Ok(sk_re),
+        Ok(ghp_re),
+        Ok(akia_re),
+        Ok(bearer_re),
+    ) = (
+        Regex::new(r"(?:uvicorn\.run|app\.run|socketio\.run|waitress\.serve|\.listen|ListenAndServe|net\.Listen|TcpListener::bind)\s*\("),
+        Regex::new(r#"(?i)(?:host\s*[:=]\s*["'](127\.0\.0\.1|localhost)["']|["'](127\.0\.0\.1|localhost)(?::\d+)?["'])"#),
+        Regex::new(r#"(?i)(?:port\s*=\s*(\d{2,5})\b|\.listen\(\s*(\d{2,5})\b|:\s*(\d{2,5})["'])"#),
+        Regex::new(r#"https?://[^\s"'`<>]*(?:cdn\.jsdelivr\.net|unpkg\.com|cdnjs\.cloudflare\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|stackpath\.bootstrapcdn\.com|ajax\.googleapis\.com|maxcdn\.bootstrapcdn\.com|cdn\.tailwindcss\.com)"#),
+        Regex::new(r#"(?i)<(?:script\b[^>]*\bsrc|link\b[^>]*\bhref)\s*=\s*["']https?://[^"']+["']"#),
+        Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+        Regex::new(r"\bghp_[A-Za-z0-9]{20,}\b"),
+        Regex::new(r"\bAKIA[0-9A-Z]{16}\b"),
+        Regex::new(r"\bBearer\s+[A-Za-z0-9._-]{16,}\b"),
+    )
+    else {
+        return;
+    };
+
+    let walker = WalkDir::new(repo_path)
+        .max_depth(16)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.file_type().is_dir() {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                let rel = e
+                    .path()
+                    .strip_prefix(repo_path)
+                    .unwrap_or(e.path())
+                    .to_string_lossy();
+                return !is_noisy_dir(&name, &rel);
+            }
+            true
+        });
+
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(repo_path)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_test_file_path(&rel)
+            || rel.starts_with(".proven/")
+            || rel.starts_with("docs/specs/")
+            || rel.ends_with(".spec.md")
+        {
+            continue;
+        }
+        files.push((entry.path().to_path_buf(), rel));
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    for (abs_p, rel) in files {
+        let lower_rel = rel.to_ascii_lowercase();
+        let ext = Path::new(&lower_rel)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if matches!(
+            ext,
+            "png" | "jpg" | "jpeg" | "gif" | "svg" | "ico" | "woff" | "woff2" | "ttf" | "eot"
+                | "pdf" | "zip" | "tar" | "gz" | "exe" | "dll" | "so" | "dylib" | "bin" | "lock"
+        ) || lower_rel.ends_with("package-lock.json")
+            || lower_rel.ends_with("cargo.lock")
+        {
+            continue;
+        }
+
+        let Some(content) = read_bounded_source_file(&abs_p) else {
+            continue;
+        };
+
+        let is_code_file = detect_language_for_ext(ext).is_some();
+        let is_template_or_web = matches!(
+            ext,
+            "html"
+                | "htm"
+                | "css"
+                | "scss"
+                | "less"
+                | "js"
+                | "jsx"
+                | "ts"
+                | "tsx"
+                | "mjs"
+                | "py"
+                | "jinja"
+                | "j2"
+                | "ejs"
+                | "hbs"
+                | "svelte"
+                | "vue"
+        );
+        let is_env_template = lower_rel.ends_with(".env.example")
+            || lower_rel.ends_with(".env.sample")
+            || lower_rel.ends_with(".env.template");
+        let is_python_or_hash = matches!(ext, "py" | "toml" | "yaml" | "yml" | "env" | "sh")
+            || lower_rel.ends_with("dockerfile")
+            || lower_rel.starts_with("dockerfile.");
+
+        let lines: Vec<&str> = content.lines().collect();
+        let has_port_env_lookup = file_looks_up_port_env(&content);
+
+        for (idx, line) in lines.iter().enumerate() {
+            let line_no = idx + 1;
+            let trimmed = line.trim();
+            if is_comment_line_for_scan(trimmed, is_python_or_hash) {
+                continue;
+            }
+
+            // A. CONTAINER_LOCALHOST_BIND & CONTAINER_PORT_MISMATCH in server code
+            if is_code_file && server_call_re.is_match(line) {
+                let mut window = String::from(*line);
+                let mut parens_bal: i32 = line.chars().map(|c| match c { '(' => 1, ')' => -1, _ => 0 }).sum();
+                let mut look = idx + 1;
+                while parens_bal > 0 && look < lines.len() && look <= idx + 6 {
+                    window.push(' ');
+                    window.push_str(lines[look].trim());
+                    parens_bal += lines[look]
+                        .chars()
+                        .map(|c| match c { '(' => 1, ')' => -1, _ => 0 })
+                        .sum::<i32>();
+                    look += 1;
+                }
+
+                if let Some(cap) = localhost_arg_re.captures(&window) {
+                    let host = cap
+                        .get(1)
+                        .or_else(|| cap.get(2))
+                        .map(|m| m.as_str())
+                        .unwrap_or("localhost");
+                    issues.push(DoctorIssue {
+                        code: "CONTAINER_LOCALHOST_BIND".to_string(),
+                        severity: "error".to_string(),
+                        target: format!("{}:{}", rel, line_no),
+                        message: format!(
+                            "`{}:{}` hardcodes `{}` bind in server startup; containers must bind `0.0.0.0`.",
+                            rel, line_no, host
+                        ),
+                        excerpt: Some(trimmed.to_string()),
+                        suggested_fix: Some("Bind server to `0.0.0.0` and read `PORT` from environment.".to_string()),
+                    });
+                }
+
+                if !exposed_ports.is_empty() && !has_port_env_lookup {
+                    for cap in code_port_re.captures_iter(&window) {
+                        let port_opt = cap
+                            .get(1)
+                            .or_else(|| cap.get(2))
+                            .or_else(|| cap.get(3))
+                            .and_then(|m| m.as_str().parse::<u16>().ok());
+                        if let Some(code_port) = port_opt
+                            && !exposed_ports.contains(&code_port)
+                        {
+                            issues.push(DoctorIssue {
+                                code: "CONTAINER_PORT_MISMATCH".to_string(),
+                                severity: "error".to_string(),
+                                target: format!("{}:{}", rel, line_no),
+                                message: format!(
+                                    "`{}:{}` hardcodes listen port `{}` without `$PORT` env lookup, conflicting with Dockerfile `EXPOSE {:?}`.",
+                                    rel, line_no, code_port, exposed_ports
+                                ),
+                                excerpt: Some(trimmed.to_string()),
+                                suggested_fix: Some(
+                                    "Read `PORT` from environment or align server listen port with Dockerfile `EXPOSE`."
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // B. EXTERNAL_CDN_ASSET
+            if is_template_or_web && (cdn_domain_re.is_match(line) || cdn_tag_re.is_match(line)) {
+                issues.push(DoctorIssue {
+                    code: "EXTERNAL_CDN_ASSET".to_string(),
+                    severity: "error".to_string(),
+                    target: format!("{}:{}", rel, line_no),
+                    message: format!(
+                        "`{}:{}` references an external HTTP/CDN asset, which fails in airgapped/isolated container environments.",
+                        rel, line_no
+                    ),
+                    excerpt: Some(trimmed.to_string()),
+                    suggested_fix: Some(
+                        "Vendor the asset locally and serve it from static files instead of an external CDN."
+                            .to_string(),
+                    ),
+                });
+            }
+
+            // C. HARDCODED_SECRET_LEAK
+            if !is_env_template {
+                for re in [&sk_re, &ghp_re, &akia_re, &bearer_re] {
+                    if let Some(m) = re.find(line) {
+                        let tok = m.as_str();
+                        if !looks_like_placeholder_secret(tok, line) {
+                            issues.push(DoctorIssue {
+                                code: "HARDCODED_SECRET_LEAK".to_string(),
+                                severity: "error".to_string(),
+                                target: format!("{}:{}", rel, line_no),
+                                message: format!(
+                                    "`{}:{}` contains a hardcoded credential/token pattern.",
+                                    rel, line_no
+                                ),
+                                excerpt: Some(redact_secret_excerpt(tok)),
+                                suggested_fix: Some(
+                                    "Remove the hardcoded secret and load it from environment variables."
+                                        .to_string(),
+                                ),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_doctor_container_checks_and_invalid_toml_warning() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::create_dir_all(repo.join("templates")).expect("mkdir templates");
+        fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+
+        fs::write(repo.join("proven.toml"), "[gate\nbad = ").expect("write bad toml");
+        fs::write(
+            repo.join("Dockerfile"),
+            "FROM python:3.12-slim\nEXPOSE 8080\nENV PORT=3000\nCMD [\"uvicorn\", \"src.app:app\", \"--host\", \"127.0.0.1\", \"--port\", \"9000\"]\n",
+        )
+        .expect("write dockerfile");
+        fs::write(
+            repo.join("src/server.py"),
+            "import uvicorn\nAPI_KEY = \"sk-realProdSecretToken1234567890\"\n\ndef start():\n    uvicorn.run(app, host=\"127.0.0.1\", port=5000)\n",
+        )
+        .expect("write server");
+        fs::write(
+            repo.join("templates/index.html"),
+            "<script src=\"https://cdn.jsdelivr.net/npm/htmx.org@1.9.10\"></script>\n",
+        )
+        .expect("write html");
+        // Placeholders and test files must NOT trigger HARDCODED_SECRET_LEAK
+        fs::write(
+            repo.join(".env.example"),
+            "OPENAI_API_KEY=sk-test-placeholder-0000000000000000\n",
+        )
+        .expect("write env example");
+        fs::write(
+            repo.join("tests/test_server.py"),
+            "TOKEN = \"sk-testonlyfixturetoken1234567890\"\n",
+        )
+        .expect("write test");
+
+        // Auto-detected via Dockerfile even when container=false
+        let report = run_doctor(repo, false);
+        let codes: HashSet<&str> = report.issues.iter().map(|i| i.code.as_str()).collect();
+        assert!(codes.contains("INVALID_PROVEN_TOML"), "{:?}", report.issues);
+        assert!(codes.contains("CONTAINER_LOCALHOST_BIND"), "{:?}", report.issues);
+        assert!(codes.contains("CONTAINER_PORT_MISMATCH"), "{:?}", report.issues);
+        assert!(codes.contains("EXTERNAL_CDN_ASSET"), "{:?}", report.issues);
+        assert!(codes.contains("HARDCODED_SECRET_LEAK"), "{:?}", report.issues);
+
+        let secret_issues: Vec<&DoctorIssue> = report
+            .issues
+            .iter()
+            .filter(|i| i.code == "HARDCODED_SECRET_LEAK")
+            .collect();
+        assert_eq!(secret_issues.len(), 1);
+        assert!(secret_issues[0].target.starts_with("src/server.py:"));
+        assert!(!secret_issues[0]
+            .excerpt
+            .as_deref()
+            .unwrap_or("")
+            .contains("realProdSecretToken1234567890"));
     }
 }

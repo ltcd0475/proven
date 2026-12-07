@@ -15,7 +15,7 @@ proven verify-proof --target "FUNC:calculate_total" --test "tests/test_billing.p
 Proven verifies:
 1. **Path Security**: Both `--test` and `--file` must reside inside the repository root (symlink escape and `..` path traversal are strictly rejected) and must not start with `-` (argument injection prevention).
 2. **Test Suite Execution**: Runs the language-appropriate test runner (`python -B -m pytest`, `cargo test --quiet`, `go test`, `node` / `npx --no-install jest`) without a shell (`Command::new`) so shell metacharacters cannot execute arbitrary commands.
-3. **Body Invocation Proof**: Parses the test file (stripping comments, docstrings, and `import`/`from`/`use` statements) to verify the target symbol (or a function defined in a `FILE:` / `CLASS:` target) is actually invoked inside the test body.
+3. **Body & Transitive Invocation Proof**: Parses the test file (stripping comments, docstrings, and `import`/`from`/`use` statements) to verify the target symbol is invoked directly or within `<= 6` transitive call-graph hops. If static traversal returns `false` after baseline tests pass, Proven runs a **1-shot sandboxed runtime entry-trap probe** inside an isolated `MutationSandbox` (never mutating the working tree) to confirm indirect/framework handler execution (such as web route callbacks) before mutation testing.
 
 ---
 
@@ -35,6 +35,7 @@ Before mutating a source file on disk, `RepoMutationLockGuard` serializes concur
 ---
 
 ## Understanding Proof Grades
-- **`TITANIUM`** (`proof_status: "pass"`): Tests pass, target is invoked in the test body, and **100% of tested AST mutants are killed** (`mutation_score == 1.0`, or no mutable operators exist in the target).
-- **`SILVER`** (`proof_status: "pass"`): Tests pass and target is invoked in the test body, but one or more mutants survived (`mutation_score < 1.0`). Survived mutants are automatically diagnosed (`causal_reflexion`) and recorded in `.proven/memory.json`.
-- **`NONE`**: Either `--mutation-check` was omitted (`proof_status: "pass"` for execution + invocation only), or verification failed (`proof_status: "fail"` when tests failed, target was never called in the test body, target does not exist in the source file, or paths were invalid).
+- **`TITANIUM`** (`proof_status: "pass"`): Tests pass, target is invoked, and **100% of tested AST mutants are killed** with zero infrastructure timeouts (or `0` mutable operators exist with real assertions). Always passes `Stop`.
+- **`SILVER`** (`proof_status: "pass"`): Tests pass and target is invoked, with partial mutant kills (`> 0` killed and `> 0` survived, or `0`-mutant function with assertions when `--mutation-check` was omitted). Survived mutants are diagnosed (`causal_reflexion`) and recorded in `memory.json`. Passes `Stop` only when qualifying (`mutation_score >= 0.80`, or `<= 1` surviving equivalent mutant after `>= 2` runs); sub-threshold `SILVER` blocks at `Stop`.
+- **`BRONZE`** (`proof_status: "fail"`): `0` mutants killed when `mutants_total > 0`, `--mutation-check` omitted on a function with mutable AST operators, or `0` mutants with zero assertions. Never sealed as verified and always blocks at `Stop` when `enforce_on_stop = true`.
+- **`NONE` / `FAILED`** (`proof_status: "fail"`): `FAILED` when baseline tests fail; `NONE` when baseline passes but the target is never reached (even after 6-hop traversal and sandboxed entry-trap probe).

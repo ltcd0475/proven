@@ -155,7 +155,10 @@ func (s *LedgerService) ReconcileAccount(balance int, delta int) int {
 "#;
     let parsed_go = parse_source_content(go_src, "ledger.go", "go");
     assert_eq!(parsed_go.functions.len(), 1);
-    assert_eq!(parsed_go.functions[0].function_id, "FUNC:ReconcileAccount");
+    assert_eq!(
+        parsed_go.functions[0].function_id,
+        "FUNC:LedgerService.ReconcileAccount"
+    );
     assert!(parsed_go.functions[0]
         .calls
         .contains(&"applyDelta".to_string()));
@@ -181,7 +184,10 @@ public class TaxCalculator {
 "#;
     let parsed_java = parse_source_content(java_src, "TaxCalculator.java", "java");
     assert_eq!(parsed_java.functions.len(), 1);
-    assert_eq!(parsed_java.functions[0].function_id, "FUNC:calculateVat");
+    assert_eq!(
+        parsed_java.functions[0].function_id,
+        "FUNC:TaxCalculator.calculateVat"
+    );
 }
 
 #[test]
@@ -905,7 +911,7 @@ def settle_order(total: int) -> int:
         true,
     );
     assert_eq!(ctx.status, "success");
-    assert_eq!(ctx.signature, "def calculate_tax(amount: int)");
+    assert_eq!(ctx.signature, "def calculate_tax(amount: int) -> int");
     assert!(
         !ctx.source_code.contains("pre_calculate_tax"),
         "FUNC:calculate_tax must never suffix-match pre_calculate_tax"
@@ -1099,7 +1105,7 @@ def after_oneliner(y: int) -> int:
     assert_eq!(parse_tag_fn.name, "parse_tag");
     assert_eq!(
         parse_tag_fn.signature,
-        "def parse_tag(tag: str, sep: str = \"#\", close: str = \")\")"
+        "def parse_tag(tag: str, sep: str = \"#\", close: str = \")\") -> str"
     );
     assert!(parse_tag_fn.docstring.contains("Raw docstring mentioning"));
     assert_eq!(
@@ -1130,7 +1136,7 @@ def after_oneliner(y: int) -> int:
         .iter()
         .find(|f| f.name == "clamp_positive")
         .unwrap();
-    assert_eq!(clamp_fn.signature, "def clamp_positive(x: int)");
+    assert_eq!(clamp_fn.signature, "def clamp_positive(x: int) -> int");
     assert_eq!(clamp_fn.start, 13);
     assert_eq!(clamp_fn.end, 13);
     assert!(clamp_fn.calls.contains(&"max_val".to_string()));
@@ -1140,7 +1146,7 @@ def after_oneliner(y: int) -> int:
         .iter()
         .find(|f| f.name == "after_oneliner")
         .unwrap();
-    assert_eq!(after_fn.signature, "def after_oneliner(y: int)");
+    assert_eq!(after_fn.signature, "def after_oneliner(y: int) -> int");
     assert_eq!(after_fn.start, 15);
     assert_eq!(after_fn.end, 18);
 }
@@ -1348,7 +1354,7 @@ def test_titanium_fee():
         1
     );
     assert_eq!(
-        zero_mut_proof.proof_grade, "SILVER",
+        zero_mut_proof.proof_grade, "BRONZE",
         "max_mutants=0 must not allow a weak test to bypass the mutation gate"
     );
 
@@ -1505,8 +1511,8 @@ def test_weak_billing():
         "Mutants must be generated for Python function even when file starts with `CONFIG = {{`"
     );
     assert_eq!(
-        proof.proof_grade, "SILVER",
-        "Weak test must be graded SILVER, never falsely certified as TITANIUM"
+        proof.proof_grade, "BRONZE",
+        "Weak test with 0 mutants killed must be graded BRONZE, never falsely certified as TITANIUM or SILVER"
     );
 }
 
@@ -1537,8 +1543,8 @@ export class CartService {
         fn_names
     );
     assert!(
-        fn_names.contains(&"validateItem"),
-        "TS class method `validateItem(count: number): boolean {{` must be indexed: got {:?}",
+        fn_names.contains(&"CartService.validateItem"),
+        "TS class method `CartService.validateItem(count: number): boolean {{` must be indexed: got {:?}",
         fn_names
     );
 
@@ -2804,7 +2810,7 @@ def hop4(x: int) -> int:
         6,
         None,
     );
-    assert_eq!(hop4_proof.proof_grade, "NONE");
+    assert_eq!(hop4_proof.proof_grade, "BRONZE");
 
     // 6. Real 8-worker `threading.Barrier` concurrency test against locked shared state (`mutex_or_atomic`)
     fs::write(
@@ -2893,11 +2899,11 @@ fn test_adversarial_oracle_omission_and_config_regressions() {
     let repo_root = dir.path();
     fs::create_dir_all(repo_root.join("src")).unwrap();
 
-    // 1. >240-char docstring cap (`<= 240` chars), `--blind --spec <source.py>` leak prevention,
+    // 1. >1000-char docstring cap (`<= 1000` chars), `--blind --spec <source.py>` leak prevention,
     //    local `UPPER_SNAKE_CASE` non-self-verification, `.25` leading-dot float, & `1e-6` scientific notation
     let long_doc = format!(
         "Max discount is 15% with tolerance 1e-6. {}",
-        "specification_clause ".repeat(18)
+        "specification_clause ".repeat(60)
     );
     fs::write(
         repo_root.join("src/pricing.py"),
@@ -2935,8 +2941,8 @@ fn test_adversarial_oracle_omission_and_config_regressions() {
     );
     for snip in &blind_self_spec.discovered_specs {
         assert!(
-            snip.excerpt.chars().count() <= 240,
-            "Spec snippet exceeded 240 chars ({}): {}",
+            snip.excerpt.chars().count() <= 1000,
+            "Spec snippet exceeded 1000 chars ({}): {}",
             snip.excerpt.chars().count(),
             snip.excerpt
         );
@@ -5926,7 +5932,10 @@ fn test_treesitter_9_languages_generics_immunity_and_3_tier_scoped_call_graph() 
     assert_eq!(py.classes, vec!["Calculator".to_string()]);
     assert_eq!(py.functions.len(), 1);
     assert_eq!(py.functions[0].name, "Calculator.add");
-    assert_eq!(py.functions[0].signature, "def add(self, a: int, b: int,)");
+    assert_eq!(
+        py.functions[0].signature,
+        "def add(self, a: int, b: int,) -> int"
+    );
     assert_eq!(py.functions[0].docstring, "Sum ints.");
     assert!(py.functions[0].calls.contains(&"normalize".to_string()));
 
@@ -5945,7 +5954,7 @@ fn test_treesitter_9_languages_generics_immunity_and_3_tier_scoped_call_graph() 
         "go",
     );
     assert!(go.classes.contains(&"Ledger".to_string()));
-    assert_eq!(go.functions[0].name, "PostEntry");
+    assert_eq!(go.functions[0].name, "Ledger.PostEntry");
     assert!(go.functions[0].calls.contains(&"applyDelta".to_string()));
 
     let ts = parse_source_content(
@@ -5987,7 +5996,7 @@ fn test_treesitter_9_languages_generics_immunity_and_3_tier_scoped_call_graph() 
         "cpp",
     );
     assert!(cpp_parsed.classes.contains(&"Ledger".to_string()));
-    assert_eq!(cpp_parsed.functions[0].name, "sumItems");
+    assert_eq!(cpp_parsed.functions[0].name, "Ledger.sumItems");
     assert!(cpp_parsed.functions[0].calls.contains(&"addPair".to_string()));
 
     let java_parsed = parse_source_content(
@@ -5996,7 +6005,7 @@ fn test_treesitter_9_languages_generics_immunity_and_3_tier_scoped_call_graph() 
         "java",
     );
     assert!(java_parsed.classes.contains(&"Tax".to_string()));
-    assert_eq!(java_parsed.functions[0].name, "computeTax");
+    assert_eq!(java_parsed.functions[0].name, "Tax.computeTax");
     assert!(java_parsed.functions[0].calls.contains(&"scaleRate".to_string()));
 
     let cs_parsed = parse_source_content(
@@ -6005,7 +6014,7 @@ fn test_treesitter_9_languages_generics_immunity_and_3_tier_scoped_call_graph() 
         "csharp",
     );
     assert!(cs_parsed.classes.contains(&"Service".to_string()));
-    assert_eq!(cs_parsed.functions[0].name, "CheckLimit");
+    assert_eq!(cs_parsed.functions[0].name, "Service.CheckLimit");
     assert!(cs_parsed.functions[0].calls.contains(&"VerifyRange".to_string()));
 
     // 2. AST Generics `<T>` & nested `>>` mutation immunity across Rust/TS/C++/Java/C#
@@ -6492,12 +6501,1886 @@ fn test_governance_v12_read_spec_cards_bash_nudge_and_role_firewall() {
     assert_eq!(run_hook_event(root, "pre-tool", &ver_write_src).exit_code, 2);
 }
 
+#[test]
+fn test_p0_1_role_gated_stop_hook_and_architect_allowlist() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("docs/specs/src/billing")).unwrap();
 
+    // High-risk src file with valid spec vs invalid spec
+    let src_code = "def charge(amount: int) -> int:\n    if amount <= 0:\n        return 0\n    return amount * 2\n";
+    fs::write(root.join("src/billing/pay.py"), src_code).unwrap();
+    fs::write(
+        root.join("tests/test_pay.py"),
+        "from src.billing.pay import charge\n\ndef test_charge():\n    assert charge(0) == 0\n    assert charge(5) == 10\n",
+    )
+    .unwrap();
 
+    // 1. Expanded architect write allowlist in PreToolUse
+    for allowed in [
+        "docs/specs/src/billing/pay.py.spec.md",
+        "docs/architecture.md",
+        "proven.toml",
+        ".env.example",
+        "services/api/.env.example",
+        ".agents/skills/helper/SKILL.md",
+        "FACTORY.md",
+        "README.md",
+    ] {
+        let payload = serde_json::json!({
+            "agent_role": "architect",
+            "tool_name": "Write",
+            "tool_input": { "file_path": allowed, "content": "# doc\n" }
+        })
+        .to_string();
+        assert_eq!(
+            run_hook_event(root, "pre-tool", &payload).exit_code,
+            0,
+            "architect allowlist must allow write to {}",
+            allowed
+        );
+    }
+    for denied in ["src/billing/pay.py", "tests/test_pay.py", ".env"] {
+        let payload = serde_json::json!({
+            "agent_role": "architect",
+            "tool_name": "Write",
+            "tool_input": { "file_path": denied, "content": "x = 1\n" }
+        })
+        .to_string();
+        let out = run_hook_event(root, "pre-tool", &payload);
+        assert_eq!(out.exit_code, 2, "architect must block write to {}", denied);
+        assert_eq!(
+            out.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+            Some("ROLE_FIREWALL_VIOLATION")
+        );
+    }
 
+    // 2. Write an invalid spec (missing required 8-field sections) -> architect Stop MUST block SPEC_VALIDATION_FAILED
+    fs::write(
+        root.join("docs/specs/src/billing/pay.py.spec.md"),
+        "# Module Spec: `src/billing/pay.py`\n\n## FUNC:charge\n- **Intent**: incomplete\n",
+    )
+    .unwrap();
+    let stop_arch = serde_json::json!({ "agent_role": "architect" }).to_string();
+    let r_arch_bad = run_hook_event(root, "stop", &stop_arch);
+    assert_eq!(r_arch_bad.exit_code, 2);
+    assert_eq!(
+        r_arch_bad.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+        Some("SPEC_VALIDATION_FAILED")
+    );
 
+    // Replace invalid spec by removing it before upserting valid spec -> architect & planner Stop pass even though pay.py is unverified
+    fs::remove_file(root.join("docs/specs/src/billing/pay.py.spec.md")).unwrap();
+    let up = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/billing/pay.py".to_string(),
+            symbol: "charge".to_string(),
+            domain: Some("Billing".to_string()),
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: Vec::new(),
+            signature: "def charge(amount: int) -> int".to_string(),
+            intent: "Double positive amount".to_string(),
+            inputs: vec!["amount: int".to_string()],
+            returns: "int".to_string(),
+            raises: Some("none".to_string()),
+            guards: vec!["amount <= 0 -> 0".to_string()],
+            constants: vec!["2".to_string(), "0".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["charge(5) == 10".to_string(), "charge(0) == 0".to_string()],
+            reason: Some("Initial spec".to_string()),
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(up["status"], "success", "{}", up);
 
+    let mut st = SessionState::load(root);
+    SessionState::push_unique(&mut st.modified_files, "src/billing/pay.py");
+    st.save(root).unwrap();
 
+    assert_eq!(run_hook_event(root, "stop", &stop_arch).exit_code, 0);
+    let stop_planner = serde_json::json!({ "agent_role": "planner" }).to_string();
+    assert_eq!(run_hook_event(root, "stop", &stop_planner).exit_code, 0);
 
+    // 3. coder / worker Stop checks code_guard only (passes without verify-proof, blocks on CODE_GUARD_CATCH)
+    let stop_coder = serde_json::json!({ "agent_role": "coder" }).to_string();
+    let stop_worker = serde_json::json!({ "agent_role": "worker" }).to_string();
+    assert_eq!(
+        run_hook_event(root, "stop", &stop_coder).exit_code,
+        0,
+        "coder Stop must not block on verify-proof when check_code passes"
+    );
+    assert_eq!(run_hook_event(root, "stop", &stop_worker).exit_code, 0);
 
+    // Introduce AI shortcut (`TODO: implement`) in src -> coder Stop blocks CODE_GUARD_CATCH
+    fs::write(
+        root.join("src/billing/pay.py"),
+        "def charge(amount: int) -> int:\n    # TODO: implement\n    if amount <= 0:\n        return 0\n    return amount * 2\n",
+    )
+    .unwrap();
+    let r_coder_bad = run_hook_event(root, "stop", &stop_coder);
+    assert_eq!(r_coder_bad.exit_code, 2);
+    assert_eq!(
+        r_coder_bad.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+        Some("CODE_GUARD_CATCH")
+    );
+    // Restore clean src
+    fs::write(root.join("src/billing/pay.py"), src_code).unwrap();
+
+    // 4. verifier_blind Stop checks assertions & REGRESSION_TEST_DROPPED (does NOT run check_code on src or verify-proof)
+    let stop_blind = serde_json::json!({ "agent_role": "verifier_blind" }).to_string();
+    SessionState::push_unique(&mut st.modified_files, "tests/test_pay.py");
+    st.save(root).unwrap();
+    assert_eq!(run_hook_event(root, "stop", &stop_blind).exit_code, 0);
+
+    // Weak test with zero assertions blocks verifier_blind Stop
+    fs::write(
+        root.join("tests/test_pay.py"),
+        "def test_charge_empty():\n    x = 1 + 1\n",
+    )
+    .unwrap();
+    let r_blind_weak = run_hook_event(root, "stop", &stop_blind);
+    assert_eq!(r_blind_weak.exit_code, 2);
+    assert_eq!(
+        r_blind_weak.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+        Some("TEST_MISSING_ASSERTIONS")
+    );
+    // Restore real test
+    fs::write(
+        root.join("tests/test_pay.py"),
+        "from src.billing.pay import charge\n\ndef test_charge():\n    assert charge(0) == 0\n    assert charge(5) == 10\n",
+    )
+    .unwrap();
+
+    // 5. verifier Stop enforces all 4 gates (including MUTATION_PROOF_REQUIRED and DOCTOR_UNHEALTHY)
+    let stop_verifier = serde_json::json!({ "agent_role": "verifier" }).to_string();
+    let r_ver_unverified = run_hook_event(root, "stop", &stop_verifier);
+    assert_eq!(r_ver_unverified.exit_code, 2);
+    assert_eq!(
+        r_ver_unverified.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+        Some("MUTATION_PROOF_REQUIRED")
+    );
+
+    // Verify proof -> verifier Stop still blocks if doctor finds error (e.g. HARDCODED_SECRET_LEAK with Dockerfile)
+    let proof = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:charge",
+        "tests/test_pay.py",
+        Some("src/billing/pay.py"),
+        true,
+        6,
+        None,
+    );
+    assert_eq!(proof.proof_grade, "TITANIUM");
+    assert_eq!(run_hook_event(root, "stop", &stop_verifier).exit_code, 0);
+
+    // Inject Dockerfile + localhost bind -> verifier Stop blocks DOCTOR_UNHEALTHY even with empty modified_files
+    fs::write(
+        root.join("Dockerfile"),
+        "FROM python:3.12-slim\nEXPOSE 8080\nCMD [\"uvicorn\", \"app:app\", \"--host\", \"127.0.0.1\", \"--port\", \"8080\"]\n",
+    )
+    .unwrap();
+    let mut empty_st = SessionState::load(root);
+    empty_st.modified_files.clear();
+    empty_st.save(root).unwrap();
+    let r_ver_doc = run_hook_event(root, "stop", &stop_verifier);
+    assert_eq!(r_ver_doc.exit_code, 2);
+    assert_eq!(
+        r_ver_doc.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+        Some("DOCTOR_UNHEALTHY")
+    );
+    fs::remove_file(root.join("Dockerfile")).unwrap();
+
+    // 6. Unset / single PROVEN_AGENT_ROLE preserves default single-agent behavior
+    fs::write(
+        root.join("src/billing/pay.py"),
+        "def charge(amount: int) -> int:\n    if amount <= 0:\n        return 0\n    return amount * 2\n\ndef extra_unverified(v: int) -> int:\n    if v <= 0:\n        return 0\n    return v + 1\n",
+    )
+    .unwrap();
+    let mut fresh_st = SessionState::load(root);
+    SessionState::push_unique(&mut fresh_st.modified_files, "src/billing/pay.py");
+    fresh_st.save(root).unwrap();
+    let cli_default_stop = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args(["hook", "run", "--event", "stop", "--path"])
+        .arg(root)
+        .args(["--payload", "{}"])
+        .env_remove("PROVEN_AGENT_ROLE")
+        .output()
+        .unwrap();
+    assert_eq!(cli_default_stop.status.code(), Some(2));
+    let out_def: serde_json::Value = serde_json::from_slice(&cli_default_stop.stdout).unwrap();
+    assert_eq!(out_def["code"], "MUTATION_PROOF_REQUIRED");
+}
+
+#[test]
+fn test_p0_2_web_api_verify_proof_6_hop_and_entry_trap_probe() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/env")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    // 1. 6-hop static chain succeeds (`hop6 -> hop5 -> hop4 -> hop3 -> hop2 -> hop1 -> leaf_calc`),
+    //    while unreachable `uncalled_leaf` fails as NONE.
+    fs::write(
+        root.join("src/chain.py"),
+        r#"def leaf_calc(x: int) -> int:
+    if x >= 10:
+        return x + 5
+    return x - 1
+
+def hop1(x: int) -> int:
+    return leaf_calc(x)
+
+def hop2(x: int) -> int:
+    return hop1(x)
+
+def hop3(x: int) -> int:
+    return hop2(x)
+
+def hop4(x: int) -> int:
+    return hop3(x)
+
+def hop5(x: int) -> int:
+    return hop4(x)
+
+def hop6(x: int) -> int:
+    return hop5(x)
+
+def uncalled_leaf(x: int) -> int:
+    return x + 1
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_chain.py"),
+        "from src.chain import hop6\n\ndef test_hop6():\n    assert hop6(10) == 15\n    assert hop6(9) == 8\n",
+    )
+    .unwrap();
+
+    let proof6 = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:leaf_calc",
+        "tests/test_chain.py",
+        Some("src/chain.py"),
+        true,
+        6,
+        None,
+    );
+    assert_eq!(proof6.proof_status, "pass", "{}", proof6.message);
+    assert_eq!(proof6.proof_grade, "TITANIUM");
+
+    let proof_uncalled = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:uncalled_leaf",
+        "tests/test_chain.py",
+        Some("src/chain.py"),
+        true,
+        6,
+        None,
+    );
+    assert_eq!(proof_uncalled.proof_status, "fail");
+    assert_eq!(proof_uncalled.proof_grade, "NONE");
+
+    // 2. Indirect HTTP route dispatch + caught exception returning HTTP 500 without printing __PROVEN_PROBE__
+    //    Also tests MutationSandbox copying nested `src/env/settings.py` cleanly!
+    fs::write(root.join("src/env/settings.py"), "MIN_PRICE = 1\n").unwrap();
+    let api_src = r#"from src.env.settings import MIN_PRICE
+
+def create_item(payload: dict) -> dict:
+    price = payload.get("price", 0)
+    if price < MIN_PRICE:
+        return {"status": 400, "ok": False}
+    return {"status": 201, "ok": True}
+
+ROUTES = {"POST /items": create_item}
+
+class FakeTestClient:
+    def __init__(self, routes, raise_server_exceptions=False):
+        self.routes = routes
+        self.raise_server_exceptions = raise_server_exceptions
+
+    def post(self, path, json):
+        handler = self.routes["POST " + path]
+        try:
+            return handler(json)
+        except Exception:
+            if self.raise_server_exceptions:
+                raise
+            # Swallow exception and emit HTTP 500 without __PROVEN_PROBE__ in stdout/stderr
+            return {"status": 500, "ok": False}
+"#;
+    fs::write(root.join("src/api.py"), api_src).unwrap();
+    fs::write(
+        root.join("tests/test_api.py"),
+        r#"from src.api import ROUTES, FakeTestClient
+
+client = FakeTestClient(ROUTES, raise_server_exceptions=False)
+
+def test_create_item_endpoint():
+    bad = client.post("/items", json={"price": 0})
+    assert bad["status"] == 400
+    assert bad["ok"] is False
+    good = client.post("/items", json={"price": 10})
+    assert good["status"] == 201
+    assert good["ok"] is True
+"#,
+    )
+    .unwrap();
+
+    let api_proof = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:create_item",
+        "tests/test_api.py",
+        Some("src/api.py"),
+        true,
+        6,
+        None,
+    );
+    assert_eq!(
+        api_proof.proof_status, "pass",
+        "Entry-trap probe must confirm indirect/HTTP-500-caught handler: {}",
+        api_proof.message
+    );
+    assert_eq!(api_proof.proof_grade, "TITANIUM");
+    assert!(
+        api_proof.message.contains("entry-trap probe"),
+        "{}",
+        api_proof.message
+    );
+    // Live working tree must remain untouched by entry-trap probe
+    let disk_after = fs::read_to_string(root.join("src/api.py")).unwrap();
+    assert_eq!(disk_after, api_src);
+}
+
+#[test]
+fn test_p0_3_shared_test_file_breaking_draft_and_direct_spec_post_tool() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("docs/specs/src")).unwrap();
+
+    fs::write(
+        root.join("src/pricing.py"),
+        r#"def calc_discount(price: int) -> int:
+    if price >= 100:
+        return price - 10
+    return price
+
+def calc_tax(price: int) -> int:
+    if price <= 0:
+        return 0
+    return price // 10
+"#,
+    )
+    .unwrap();
+
+    let test_v1 = r#"from src.pricing import calc_discount, calc_tax
+
+def test_calc_discount():
+    assert calc_discount(100) == 90
+    assert calc_discount(99) == 99
+
+def test_calc_tax():
+    assert calc_tax(0) == 0
+    assert calc_tax(100) == 10
+"#;
+    fs::write(root.join("tests/test_pricing.py"), test_v1).unwrap();
+
+    for (sym, sig, ret, g, c, cases) in [
+        (
+            "calc_discount",
+            "def calc_discount(price: int) -> int",
+            "int",
+            vec!["price >= 100 -> price - 10".to_string()],
+            vec!["100".to_string(), "10".to_string()],
+            vec!["calc_discount(100) == 90".to_string()],
+        ),
+        (
+            "calc_tax",
+            "def calc_tax(price: int) -> int",
+            "int",
+            vec!["price <= 0 -> 0".to_string()],
+            vec!["0".to_string(), "10".to_string()],
+            vec!["calc_tax(100) == 10".to_string()],
+        ),
+    ] {
+        let up = upsert_spec(
+            root,
+            &UpsertSpecRequest {
+                source_file: "src/pricing.py".to_string(),
+                symbol: sym.to_string(),
+                domain: Some("Pricing".to_string()),
+                types_and_imports: None,
+                module_invariants: None,
+                env_keys: Vec::new(),
+                signature: sig.to_string(),
+                intent: format!("Compute {}", sym),
+                inputs: vec!["price: int".to_string()],
+                returns: ret.to_string(),
+                raises: Some("none".to_string()),
+                guards: g,
+                constants: c,
+                side_effects_and_invariants: "pure".to_string(),
+                canonical_cases: cases,
+                reason: Some("Initial".to_string()),
+                allow_breaking: false,
+            },
+        );
+        assert_eq!(up["status"], "success", "{}", up);
+    }
+
+    assert_eq!(
+        MicroMutationGate::verify_proof(
+            root,
+            "FUNC:calc_discount",
+            "tests/test_pricing.py",
+            Some("src/pricing.py"),
+            true,
+            6,
+            None,
+        )
+        .proof_grade,
+        "TITANIUM"
+    );
+    assert_eq!(
+        MicroMutationGate::verify_proof(
+            root,
+            "FUNC:calc_tax",
+            "tests/test_pricing.py",
+            Some("src/pricing.py"),
+            true,
+            6,
+            None,
+        )
+        .proof_grade,
+        "TITANIUM"
+    );
+
+    // Architect approves breaking change on calc_discount ONLY (using seat_arch)
+    let cli_break = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_AGENT_ROLE", "architect")
+        .env("PROVEN_SEAT_ID", "seat_arch")
+        .args([
+            "spec",
+            "upsert",
+            "--file",
+            "src/pricing.py",
+            "--symbol",
+            "calc_discount",
+            "--signature",
+            "def calc_discount(price: int) -> int",
+            "--intent",
+            "Compute new discount",
+            "--returns",
+            "int",
+            "--inputs",
+            "price: int",
+            "--guards",
+            "price >= 100 -> price - 20",
+            "--constants",
+            "100,20",
+            "--cases",
+            "calc_discount(100) == 80",
+            "--allow-breaking",
+            "--reason",
+            "Increase discount from 10 to 20",
+            "--path",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        cli_break.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_break.stderr)
+    );
+    assert!(proven::spec_manager::is_symbol_breaking_draft_on_disk(
+        root,
+        "src/pricing.py",
+        "FUNC:calc_discount"
+    ));
+
+    // Different seat (`seat_blind`) edits ONLY `test_calc_discount` in the shared test file
+    let test_v2 = r#"from src.pricing import calc_discount, calc_tax
+
+def test_calc_discount():
+    assert calc_discount(100) == 80
+    assert calc_discount(99) == 99
+
+def test_calc_tax():
+    assert calc_tax(0) == 0
+    assert calc_tax(100) == 10
+"#;
+    let pre_edit_shared = serde_json::json!({
+        "tool_name": "Write",
+        "tool_input": { "file_path": "tests/test_pricing.py", "content": test_v2 }
+    })
+    .to_string();
+    let cli_pre = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_AGENT_ROLE", "verifier_blind")
+        .env("PROVEN_SEAT_ID", "seat_blind")
+        .args(["hook", "run", "--event", "pre-tool", "--path"])
+        .arg(root)
+        .args(["--payload", &pre_edit_shared])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cli_pre.status.code(),
+        Some(0),
+        "Shared test file sibling calc_tax must NOT cross-lock calc_discount: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_pre.stdout),
+        String::from_utf8_lossy(&cli_pre.stderr)
+    );
+
+    // Update implementation & test, then verify-proof -> seals TITANIUM_VERIFIED and clears BREAKING_DRAFT
+    fs::write(
+        root.join("src/pricing.py"),
+        r#"def calc_discount(price: int) -> int:
+    if price >= 100:
+        return price - 20
+    return price
+
+def calc_tax(price: int) -> int:
+    if price <= 0:
+        return 0
+    return price // 10
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("tests/test_pricing.py"), test_v2).unwrap();
+
+    let post_proof = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:calc_discount",
+        "tests/test_pricing.py",
+        Some("src/pricing.py"),
+        true,
+        6,
+        None,
+    );
+    assert_eq!(post_proof.proof_grade, "TITANIUM");
+    assert!(
+        !proven::spec_manager::is_symbol_breaking_draft_on_disk(
+            root,
+            "src/pricing.py",
+            "FUNC:calc_discount"
+        ),
+        "verify-proof must clear BREAKING_DRAFT by sealing TITANIUM_VERIFIED"
+    );
+
+    // Direct .spec.md edit in PostToolUse: breaking signature change without Breaking Reason blocks BREAKING_SPEC_CHANGE
+    let spec_path = root.join("docs/specs/src/pricing.py.spec.md");
+    let raw_spec = fs::read_to_string(&spec_path).unwrap();
+    let bad_spec = raw_spec.replace(
+        "def calc_tax(price: int) -> int",
+        "def calc_tax(price: int, rate: int) -> int",
+    );
+    fs::write(&spec_path, &bad_spec).unwrap();
+    let post_bad = serde_json::json!({
+        "agent_role": "architect",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "docs/specs/src/pricing.py.spec.md", "content": bad_spec }
+    })
+    .to_string();
+    let out_bad = run_hook_event(root, "post-tool", &post_bad);
+    assert_eq!(out_bad.exit_code, 2);
+    assert_eq!(
+        out_bad.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+        Some("BREAKING_SPEC_CHANGE")
+    );
+
+    // With `- **Breaking Reason**:`, direct .spec.md edit succeeds and records BREAKING_DRAFT
+    let good_spec = bad_spec.replace(
+        "## FUNC:calc_tax\n",
+        "## FUNC:calc_tax\n- **Breaking Reason**: Add configurable rate\n",
+    );
+    fs::write(&spec_path, &good_spec).unwrap();
+    let post_good = serde_json::json!({
+        "agent_role": "architect",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "docs/specs/src/pricing.py.spec.md", "content": good_spec }
+    })
+    .to_string();
+    let out_good = run_hook_event(root, "post-tool", &post_good);
+    assert_eq!(out_good.exit_code, 0);
+    assert!(proven::spec_manager::is_symbol_breaking_draft_on_disk(
+        root,
+        "src/pricing.py",
+        "FUNC:calc_tax"
+    ));
+}
+
+#[test]
+fn test_p0_4_proven_state_dir_isolation_per_seat_and_locking() {
+    let dir = tempdir().unwrap();
+    let workspace = dir.path();
+    let repo = workspace.join("deliverable_repo");
+    let ext_state = workspace.join("external_proven_state");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    fs::write(
+        repo.join("src/math.py"),
+        "def double_pos(x: int) -> int:\n    if x <= 0:\n        return 0\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tests/test_math.py"),
+        "from src.math import double_pos\n\ndef test_double_pos():\n    assert double_pos(0) == 0\n    assert double_pos(4) == 8\n",
+    )
+    .unwrap();
+
+    // 1. Run upsert, blueprint, hook, and verify-proof with external PROVEN_STATE_DIR and distinct seats
+    let up = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_STATE_DIR", &ext_state)
+        .env("PROVEN_AGENT_ROLE", "architect")
+        .env("PROVEN_SEAT_ID", "seat_arch")
+        .args([
+            "spec",
+            "upsert",
+            "--file",
+            "src/math.py",
+            "--symbol",
+            "double_pos",
+            "--signature",
+            "def double_pos(x: int) -> int",
+            "--intent",
+            "Double positive ints",
+            "--returns",
+            "int",
+            "--inputs",
+            "x: int",
+            "--guards",
+            "x <= 0 -> 0",
+            "--constants",
+            "0,2",
+            "--cases",
+            "double_pos(4) == 8",
+            "--path",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(up.status.success(), "{}", String::from_utf8_lossy(&up.stderr));
+
+    let bp = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_STATE_DIR", &ext_state)
+        .env("PROVEN_AGENT_ROLE", "coder")
+        .env("PROVEN_SEAT_ID", "seat_coder")
+        .args(["blueprint", "--file", "src/math.py", "--path"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(bp.status.success(), "{}", String::from_utf8_lossy(&bp.stderr));
+
+    let vp = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_STATE_DIR", &ext_state)
+        .env("PROVEN_AGENT_ROLE", "verifier")
+        .env("PROVEN_SEAT_ID", "seat_verifier")
+        .args([
+            "verify-proof",
+            "--target",
+            "FUNC:double_pos",
+            "--test",
+            "tests/test_math.py",
+            "--file",
+            "src/math.py",
+            "--mutation-check",
+            "--path",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(vp.status.success(), "{}", String::from_utf8_lossy(&vp.stderr));
+
+    // Deliverable repo MUST NOT contain `.proven/` or `docs/specs/`
+    assert!(
+        !repo.join(".proven").exists(),
+        ".proven must NOT be created inside repo when PROVEN_STATE_DIR is set"
+    );
+    assert!(
+        !repo.join("docs/specs").exists(),
+        "docs/specs must NOT be created inside repo when PROVEN_STATE_DIR is set"
+    );
+
+    // External state MUST contain partitioned seat states, specs, snapshots, test_graph, and verified_targets with ast_sha256
+    assert!(ext_state.join("session_state.seat_arch.json").is_file());
+    assert!(ext_state.join("session_state.seat_coder.json").is_file());
+    assert!(ext_state.join("session_state.seat_verifier.json").is_file());
+    assert!(ext_state.join("specs/src/math.py.spec.md").is_file());
+    assert!(ext_state.join("specs/.snapshots/src/math.py.jsonl").is_file());
+    assert!(ext_state.join("specs/test_graph.json").is_file());
+
+    let coder_st: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(ext_state.join("session_state.seat_coder.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        coder_st["blueprinted_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "src/math.py")
+    );
+
+    let ver_st: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(ext_state.join("session_state.seat_verifier.json")).unwrap(),
+    )
+    .unwrap();
+    let vt_val = ver_st["verified_targets"]["src/math.py::double_pos"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        vt_val.starts_with("TITANIUM:") && vt_val.len() > "TITANIUM:".len() + 16,
+        "verified_targets must store GRADE:ast_sha256, got `{}`",
+        vt_val
+    );
+
+    // 2. Without PROVEN_STATE_DIR, ensure_proven_gitignore writes .mutation.lock and session_state*.json
+    fs::create_dir_all(repo.join(".proven")).unwrap();
+    fs::write(repo.join(".proven/.gitignore"), "ast_index.json\n").unwrap();
+    proven::config::ensure_proven_gitignore(&repo);
+    let gi = fs::read_to_string(repo.join(".proven/.gitignore")).unwrap();
+    assert!(gi.contains(".mutation.lock"), "{}", gi);
+    assert!(gi.contains("session_state*.json"), "{}", gi);
+
+    // 3. Concurrent locked writes via atomic_write_locked do not corrupt target file
+    let target_file = ext_state.join("concurrent_test.json");
+    let repo_ref = &repo;
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let tf = &target_file;
+            s.spawn(move || {
+                let body = format!("{{\"worker\": {}}}\n", i);
+                proven::config::atomic_write_locked(repo_ref, ".conc_test.lock", tf, &body)
+                    .unwrap();
+            });
+        }
+    });
+    let final_raw = fs::read_to_string(&target_file).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&final_raw).unwrap();
+    assert!(parsed["worker"].as_u64().is_some());
+}
+
+#[test]
+fn test_p0_5_standardized_proof_grades_and_arena_silver_accepted() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(
+        root.join("src/grades.py"),
+        r#"def branchy(a: int, b: int) -> int:
+    if a >= 10:
+        a = a + 5
+    if b <= 0:
+        return a - 1
+    return a + b
+
+def noop_const(x: int) -> int:
+    return x
+
+def multi_op(x: int) -> int:
+    if x >= 10:
+        return x + 1
+    if x >= 5:
+        return x + 2
+    if x >= 1:
+        return x + 3
+    return 99
+"#,
+    )
+    .unwrap();
+
+    // 0-kill test on branchy -> BRONZE, proof_status = fail, NOT sealed in test_graph
+    fs::write(
+        root.join("tests/test_zero_kill.py"),
+        "from src.grades import branchy\n\ndef test_zero_kill():\n    assert isinstance(branchy(15, 2), int)\n",
+    )
+    .unwrap();
+    let bronze_zero = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:branchy",
+        "tests/test_zero_kill.py",
+        Some("src/grades.py"),
+        true,
+        4,
+        None,
+    );
+    assert_eq!(bronze_zero.proof_grade, "BRONZE");
+    assert_eq!(bronze_zero.proof_status, "fail");
+    assert!(load_test_graph_store(root).bindings.is_empty());
+
+    // mutation_check == false on branchy (has mutatable ops) -> BRONZE
+    let bronze_nomut = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:branchy",
+        "tests/test_zero_kill.py",
+        Some("src/grades.py"),
+        false,
+        4,
+        None,
+    );
+    assert_eq!(bronze_nomut.proof_grade, "BRONZE");
+    assert_eq!(bronze_nomut.proof_status, "fail");
+
+    // 0-mutant function with zero-assertion test -> BRONZE
+    fs::write(
+        root.join("tests/test_no_assert.py"),
+        "from src.grades import noop_const\n\ndef test_noop():\n    noop_const(5)\n",
+    )
+    .unwrap();
+    let bronze_no_assert = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:noop_const",
+        "tests/test_no_assert.py",
+        Some("src/grades.py"),
+        true,
+        4,
+        None,
+    );
+    assert_eq!(bronze_no_assert.proof_grade, "BRONZE");
+    assert_eq!(bronze_no_assert.proof_status, "fail");
+
+    // SILVER with <= 1 surviving mutant: blocks Stop on run_count == 1, passes Stop on run_count >= 2
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::write(
+        root.join("src/billing/silver_one.py"),
+        "def calc_silver(a: int, b: int) -> int:\n    if a >= 10:\n        return a + 5\n    return b\n",
+    )
+    .unwrap();
+    let up_s = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/billing/silver_one.py".to_string(),
+            symbol: "calc_silver".to_string(),
+            domain: Some("Billing".to_string()),
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: Vec::new(),
+            signature: "def calc_silver(a: int, b: int) -> int".to_string(),
+            intent: "Add bonus above threshold".to_string(),
+            inputs: vec!["a: int".to_string(), "b: int".to_string()],
+            returns: "int".to_string(),
+            raises: Some("none".to_string()),
+            guards: vec!["a >= 10 -> a + 5".to_string()],
+            constants: vec!["10".to_string(), "5".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["calc_silver(5, 2) == 2".to_string()],
+            reason: Some("Initial spec".to_string()),
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(up_s["status"], "success", "{}", up_s);
+    fs::write(
+        root.join("tests/test_partial_silver.py"),
+        "from src.billing.silver_one import calc_silver\n\ndef test_partial():\n    assert calc_silver(5, 2) == 2\n",
+    )
+    .unwrap();
+    let s1 = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:calc_silver",
+        "tests/test_partial_silver.py",
+        Some("src/billing/silver_one.py"),
+        true,
+        2,
+        None,
+    );
+    assert_eq!(s1.proof_grade, "SILVER", "{}", s1.message);
+    assert_eq!(s1.proof_status, "pass");
+
+    let mut st = SessionState::load(root);
+    SessionState::push_unique(&mut st.modified_files, "src/billing/silver_one.py");
+    st.save(root).unwrap();
+    let stop_payload = serde_json::json!({ "agent_role": "verifier" }).to_string();
+    // run_count == 1 and score 0.50 (< 0.80) -> Stop blocks!
+    let stop_1 = run_hook_event(root, "stop", &stop_payload);
+    assert_eq!(stop_1.exit_code, 2, "{:?}", stop_1.stdout_json);
+    assert_eq!(
+        stop_1.stdout_json.as_ref().and_then(|v| v["code"].as_str()),
+        Some("MUTATION_PROOF_REQUIRED"),
+        "{:?}",
+        stop_1.stdout_json
+    );
+
+    // 2nd run increments run_count to 2 -> qualifying SILVER (<=1 survivor & run_count >= 2) passes Stop!
+    let s2 = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:calc_silver",
+        "tests/test_partial_silver.py",
+        Some("src/billing/silver_one.py"),
+        true,
+        2,
+        None,
+    );
+    assert_eq!(s2.proof_grade, "SILVER");
+    let store_after = load_test_graph_store(root);
+    assert_eq!(store_after.bindings[0].run_count, 2);
+    let stop_2 = run_hook_event(root, "stop", &stop_payload);
+    assert_eq!(stop_2.exit_code, 0, "{:?}", stop_2.stderr_msg);
+
+    // Arena round 2 with qualifying SILVER -> SILVER_ACCEPTED without pinning VULNERABILITY
+    let arena_res = TriAgentArena::referee_round(
+        root,
+        "FUNC:calc_silver",
+        "tests/test_partial_silver.py",
+        2,
+        None,
+    );
+    assert_eq!(arena_res.stop_condition, "SILVER_ACCEPTED");
+    let pinned = GraphMemoryManager::get_pinned_lessons(root, Some("FUNC:calc_silver"));
+    assert!(
+        !pinned.iter().any(|l| l.failure_mode == "VULNERABILITY"),
+        "SILVER_ACCEPTED must not pin VULNERABILITY: {:?}",
+        pinned
+    );
+
+    // >= 80% SILVER (e.g., 4/5 killed) passes Stop immediately even on 1st run
+    let dir2 = tempdir().unwrap();
+    let root2 = dir2.path();
+    fs::create_dir_all(root2.join("src/billing")).unwrap();
+    fs::create_dir_all(root2.join("tests")).unwrap();
+    fs::write(
+        root2.join("src/billing/high_silver.py"),
+        r#"def score_tier(x: int) -> int:
+    if x >= 10:
+        return x + 1
+    if x >= 5:
+        return x + 2
+    return 0
+"#,
+    )
+    .unwrap();
+    let up_s80 = upsert_spec(
+        root2,
+        &UpsertSpecRequest {
+            source_file: "src/billing/high_silver.py".to_string(),
+            symbol: "score_tier".to_string(),
+            domain: Some("Billing".to_string()),
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: Vec::new(),
+            signature: "def score_tier(x: int) -> int".to_string(),
+            intent: "Compute score tier".to_string(),
+            inputs: vec!["x: int".to_string()],
+            returns: "int".to_string(),
+            raises: Some("none".to_string()),
+            guards: vec!["x >= 10 -> x + 1".to_string(), "x >= 5 -> x + 2".to_string()],
+            constants: vec!["10".to_string(), "5".to_string(), "1".to_string(), "2".to_string(), "0".to_string()],
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["score_tier(11) == 12".to_string()],
+            reason: Some("Initial spec".to_string()),
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(up_s80["status"], "success", "{}", up_s80);
+    fs::write(
+        root2.join("tests/test_high_silver.py"),
+        "from src.billing.high_silver import score_tier\n\ndef test_high_silver():\n    assert score_tier(11) == 12\n    assert score_tier(5) == 7\n",
+    )
+    .unwrap();
+    let s80 = MicroMutationGate::verify_proof(
+        root2,
+        "FUNC:score_tier",
+        "tests/test_high_silver.py",
+        Some("src/billing/high_silver.py"),
+        true,
+        5,
+        None,
+    );
+    assert_eq!(s80.proof_grade, "SILVER", "{}", s80.message);
+    assert!(s80.mutation_proof.as_ref().unwrap().mutation_score >= 0.80);
+    let mut st2 = SessionState::load(root2);
+    SessionState::push_unique(&mut st2.modified_files, "src/billing/high_silver.py");
+    st2.save(root2).unwrap();
+    let stop_80 = run_hook_event(root2, "stop", &stop_payload);
+    assert_eq!(stop_80.exit_code, 0, "{:?} | s80={:?}", stop_80, s80);
+}
+
+#[test]
+fn test_p0_6_hard_role_enforcement_bash_cli_and_mcp() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("docs/specs/src")).unwrap();
+
+    fs::write(
+        root.join("src/app.py"),
+        "def calc(x: int) -> int:\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_app.py"),
+        "from src.app import calc\n\ndef test_calc():\n    assert calc(1) == 2\n",
+    )
+    .unwrap();
+
+    // 1. Bash firewall for verifier_blind via CLI subprocess (including flag-bypass variants)
+    for cmd in [
+        "cat src/app.py",
+        "cat -n src/app.py",
+        "Get-Content src/app.py",
+        "Get-Content -Path src/app.py",
+        "Select-String -Pattern calc src/app.py",
+        "Select-String -Path src/app.py -Pattern SECRET",
+        "rg def src/",
+        "echo x | rg -f src/app.py",
+        "echo x | grep -n SECRET src/app.py",
+        "git show HEAD:src/app.py",
+        "python -c \"print(open('src/app.py').read())\"",
+    ] {
+        let p = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd }
+        })
+        .to_string();
+        let out = Command::new(env!("CARGO_BIN_EXE_proven"))
+            .env("PROVEN_AGENT_ROLE", "verifier_blind")
+            .args(["hook", "run", "--event", "pre-tool", "--path"])
+            .arg(root)
+            .args(["--payload", &p])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "must block `{}`", cmd);
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["code"], "ROLE_FIREWALL_VIOLATION", "for `{}`: {}", cmd, j);
+    }
+
+    for allowed_cmd in ["cat tests/test_app.py", "pytest tests/test_app.py -q"] {
+        let p = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": allowed_cmd }
+        })
+        .to_string();
+        let out = Command::new(env!("CARGO_BIN_EXE_proven"))
+            .env("PROVEN_AGENT_ROLE", "verifier_blind")
+            .args(["hook", "run", "--event", "pre-tool", "--path"])
+            .arg(root)
+            .args(["--payload", &p])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "must allow `{}`", allowed_cmd);
+    }
+
+    // 2. CLI role enforcement: coder blocked on spec upsert, doctor migrate/archive, test unbind
+    let coder_upsert = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_AGENT_ROLE", "coder")
+        .args([
+            "spec",
+            "upsert",
+            "--file",
+            "src/app.py",
+            "--symbol",
+            "calc",
+            "--signature",
+            "def calc(x: int) -> int",
+            "--intent",
+            "inc",
+            "--returns",
+            "int",
+            "--path",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    let up_json: serde_json::Value = serde_json::from_slice(&coder_upsert.stdout).unwrap();
+    assert_eq!(up_json["status"], "error", "{}", up_json);
+    assert_eq!(up_json["code"], "ROLE_FIREWALL_VIOLATION");
+
+    let coder_migrate = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_AGENT_ROLE", "coder")
+        .args([
+            "doctor",
+            "migrate",
+            "--from",
+            "src/app.py::FUNC:calc",
+            "--to",
+            "src/app.py::FUNC:calc2",
+            "--path",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(!coder_migrate.status.success());
+    let mig_json: serde_json::Value = serde_json::from_slice(&coder_migrate.stdout).unwrap();
+    assert_eq!(mig_json["code"], "ROLE_FIREWALL_VIOLATION");
+
+    let coder_unbind = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_AGENT_ROLE", "worker")
+        .args([
+            "test",
+            "unbind",
+            "--target",
+            "FUNC:calc",
+            "--test",
+            "tests/test_app.py",
+            "--path",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    let unbind_json: serde_json::Value = serde_json::from_slice(&coder_unbind.stdout).unwrap();
+    assert_eq!(unbind_json["code"], "ROLE_FIREWALL_VIOLATION");
+
+    // 3. CLI `proven context` forces blind_mode=true when PROVEN_AGENT_ROLE=verifier_blind
+    let blind_cli_ctx = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_AGENT_ROLE", "verifier_blind")
+        .args([
+            "context",
+            "--target",
+            "FUNC:calc",
+            "--file",
+            "src/app.py",
+            "--json",
+            "--path",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(blind_cli_ctx.status.success());
+    let ctx_json: serde_json::Value = serde_json::from_slice(&blind_cli_ctx.stdout).unwrap();
+    assert_eq!(ctx_json["blind_mode"], true);
+    assert_eq!(ctx_json["source_code"], "");
+
+    // 4. Live MCP subprocess under PROVEN_AGENT_ROLE=verifier_blind cannot escalate via payload `agent_role`
+    let mut child = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .env("PROVEN_AGENT_ROLE", "verifier_blind")
+        .args(["mcp", "serve", "--path"])
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let reqs = format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "proven_scoped_context",
+                    "arguments": {
+                        "agent_role": "architect",
+                        "target": "FUNC:calc",
+                        "file": "src/app.py",
+                        "blind": false
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "proven_spec_upsert",
+                    "arguments": {
+                        "agent_role": "architect",
+                        "source_file": "src/app.py",
+                        "symbol": "calc",
+                        "signature": "def calc(x: int) -> int",
+                        "intent": "inc",
+                        "returns": "int"
+                    }
+                }
+            })
+        );
+        stdin.write_all(reqs.as_bytes()).unwrap();
+    }
+    let mcp_out = child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    let stdout_s = String::from_utf8_lossy(&mcp_out.stdout);
+    let lines: Vec<serde_json::Value> = stdout_s
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let inner1: serde_json::Value =
+        serde_json::from_str(lines[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner1["blind_mode"], true);
+    assert_eq!(inner1["source_code"], "");
+    assert_eq!(lines[1]["result"]["isError"], true);
+    let inner2: serde_json::Value =
+        serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner2["code"], "ROLE_FIREWALL_VIOLATION");
+}
+
+#[test]
+fn test_p1_7_ast_parser_upgrades_and_index_invalidation() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // 1. Python decorated_definition, async def -> ReturnType, Depends(...), Pydantic BaseModel fields
+    let py_api = r#"from pydantic import BaseModel
+from src.deps import get_db
+
+class ItemIn(BaseModel):
+    name: str
+    price: float
+
+class ItemOut(BaseModel):
+    id: int
+
+@app.post("/items")
+async def create_item(req: ItemIn, db = Depends(get_db)) -> ItemOut:
+    return ItemOut(id=1)
+"#;
+    fs::write(root.join("src/deps.py"), "def get_db():\n    return None\n").unwrap();
+    fs::write(root.join("src/routes.py"), py_api).unwrap();
+
+    let parsed_py = parse_source_content(py_api, "src/routes.py", "python");
+    let create_fn = parsed_py
+        .functions
+        .iter()
+        .find(|f| f.name == "create_item")
+        .unwrap();
+    assert!(
+        create_fn.signature.starts_with("async def create_item(")
+            && create_fn.signature.ends_with("-> ItemOut"),
+        "signature={}",
+        create_fn.signature
+    );
+    assert_eq!(create_fn.start, 12, "start line must point to async def");
+    assert!(create_fn.calls.iter().any(|c| c.contains("post")), "{:?}", create_fn.calls);
+    assert!(create_fn.calls.iter().any(|c| c == "get_db"), "{:?}", create_fn.calls);
+    assert!(create_fn.uses.iter().any(|u| u == "ItemIn"), "{:?}", create_fn.uses);
+    assert!(create_fn.uses.iter().any(|u| u == "ItemOut"), "{:?}", create_fn.uses);
+
+    // 2. Brace languages: TS constructor, interface fields, route callbacks (TS/Go/Rust)
+    let ts_src = r#"export interface OrderReq {
+    id: string;
+    total: number;
+}
+export class Svc {
+    constructor(seed: number) {}
+    compute(v: number): number { return v + 1; }
+}
+app.get("/health", (req, res) => {
+    return res.status(200);
+});
+"#;
+    fs::write(root.join("src/service.ts"), ts_src).unwrap();
+    let parsed_ts = parse_source_content(ts_src, "src/service.ts", "typescript");
+    let ts_names: Vec<&str> = parsed_ts.functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(ts_names.contains(&"Svc.constructor"), "{:?}", ts_names);
+    assert!(ts_names.contains(&"Svc.compute"), "{:?}", ts_names);
+    assert!(ts_names.contains(&"route:GET:/health"), "{:?}", ts_names);
+
+    let go_src = r#"package main
+func handlePay() {}
+func register(mux *Mux) {
+    mux.HandleFunc("/pay", handlePay)
+}
+"#;
+    let parsed_go = parse_source_content(go_src, "src/main.go", "go");
+    let reg_fn = parsed_go
+        .functions
+        .iter()
+        .find(|f| f.name == "register")
+        .unwrap();
+    assert!(reg_fn.calls.contains(&"handlePay".to_string()), "{:?}", reg_fn.calls);
+
+    let rs_src = r#"pub struct Item { pub id: u64 }
+pub fn list_items() {}
+pub fn router() {
+    Router::new().route("/items", get(list_items));
+}
+"#;
+    let parsed_rs = parse_source_content(rs_src, "src/lib.rs", "rust");
+    let router_fn = parsed_rs
+        .functions
+        .iter()
+        .find(|f| f.name == "router")
+        .unwrap();
+    assert!(
+        router_fn.calls.contains(&"list_items".to_string()),
+        "{:?}",
+        router_fn.calls
+    );
+
+    // 3. Graph: Pydantic/TS interface field summaries + File --(imports)--> File + ast_index.json mtime/len invalidation
+    let graph = build_repo_graph_parallel(root);
+    let item_in_node = graph.nodes.get("CLASS:ItemIn").unwrap();
+    assert!(
+        item_in_node
+            .signature
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("fields: "),
+        "{:?}",
+        item_in_node.signature
+    );
+    let order_req_node = graph.nodes.get("CLASS:OrderReq").unwrap();
+    assert!(
+        order_req_node
+            .signature
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("fields: "),
+        "{:?}",
+        order_req_node.signature
+    );
+    assert!(
+        graph.edges.iter().any(|e| {
+            e.src == "FILE:src/routes.py"
+                && e.dst == "FILE:src/deps.py"
+                && e.relation == "imports"
+        }),
+        "Expected File --(imports)--> File edge, got {:?}",
+        graph.edges
+    );
+
+    // Populate ast_index.json via extract_scoped_context
+    let _ = extract_scoped_context(root, Some("FUNC:create_item"), None, false);
+    let idx_raw = fs::read_to_string(root.join(".proven/ast_index.json")).unwrap();
+    let idx_json: serde_json::Value = serde_json::from_str(&idx_raw).unwrap();
+    assert_eq!(idx_json["schema_version"], "1.1");
+    assert!(idx_json["files"]["src/deps.py"]["mtime_ns"].as_u64().is_some());
+    assert!(idx_json["files"]["src/deps.py"]["len"].as_u64().is_some());
+
+    // Modify src/deps.py (changes len & mtime) -> cache invalidates and resolves newly added `fresh_dep_helper`
+    fs::write(
+        root.join("src/deps.py"),
+        "def get_db():\n    return None\n\ndef fresh_dep_helper():\n    return 42\n",
+    )
+    .unwrap();
+    let ctx_new = extract_scoped_context(root, Some("FUNC:fresh_dep_helper"), None, false);
+    assert_eq!(ctx_new.status, "success");
+    assert_eq!(ctx_new.source_file, "src/deps.py");
+
+    // 4. Pass 2 class-qualified matching: FUNC:ClassA.process must NOT match ClassB.process
+    fs::write(
+        root.join("src/classes.py"),
+        "class ClassB:\n    def process(self) -> int:\n        return 1\n",
+    )
+    .unwrap();
+    let parsed_cls = parse_source_content(
+        &fs::read_to_string(root.join("src/classes.py")).unwrap(),
+        "src/classes.py",
+        "python",
+    );
+    assert!(
+        proven::ast_graph::find_matching_function(&parsed_cls.functions, "FUNC:ClassA.process")
+            .is_none(),
+        "ClassA.process must never match ClassB.process"
+    );
+    assert!(
+        proven::ast_graph::find_matching_function(&parsed_cls.functions, "FUNC:ClassB.process")
+            .is_some()
+    );
+}
+
+#[test]
+fn test_p1_8_unverified_business_rule_http_status_and_spec_fields() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("docs/specs/src")).unwrap();
+
+    fs::write(
+        root.join("src/http_svc.py"),
+        r#"def handle_order(valid: bool, tier: int) -> int:
+    if not valid:
+        raise HTTPException(status_code=404, detail="not found")
+    if tier == 2:
+        return JSONResponse({"ok": True}, status_code=201)
+    return 422
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/magic_svc.py"),
+        "def bad_fee(x: float) -> float:\n    return x * 0.777\n",
+    )
+    .unwrap();
+
+    // Spec puts `2` in guards and `422` in returns -> check_code must NOT flag 404, 201, 2, or 422
+    let up = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/http_svc.py".to_string(),
+            symbol: "handle_order".to_string(),
+            domain: Some("HTTP".to_string()),
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: Vec::new(),
+            signature: "def handle_order(valid: bool, tier: int) -> int".to_string(),
+            intent: "Handle order".to_string(),
+            inputs: vec!["valid: bool".to_string(), "tier: int".to_string()],
+            returns: "int (422 fallback)".to_string(),
+            raises: Some("HTTPException(404)".to_string()),
+            guards: vec!["not valid -> 404".to_string(), "tier == 2 -> 201".to_string()],
+            constants: Vec::new(),
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["handle_order(True, 2) -> 201".to_string()],
+            reason: Some("Spec fields verify literals".to_string()),
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(up["status"], "success", "{}", up);
+
+    let rep_ok = check_code_files(root, &["src/http_svc.py".to_string()]);
+    assert!(
+        rep_ok.passed && rep_ok.unverified_business_rules.is_empty(),
+        "HTTP statuses & spec fields must not trigger false positives: {:?}",
+        rep_ok
+    );
+
+    let up_magic = upsert_spec(
+        root,
+        &UpsertSpecRequest {
+            source_file: "src/magic_svc.py".to_string(),
+            symbol: "bad_fee".to_string(),
+            domain: Some("Pricing".to_string()),
+            types_and_imports: None,
+            module_invariants: None,
+            env_keys: Vec::new(),
+            signature: "def bad_fee(x: float) -> float".to_string(),
+            intent: "Compute fee".to_string(),
+            inputs: vec!["x: float".to_string()],
+            returns: "float".to_string(),
+            raises: Some("none".to_string()),
+            guards: vec!["none".to_string()],
+            constants: Vec::new(),
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["bad_fee(10.0) -> 2.0".to_string()],
+            reason: Some("Spec omits 0.777 constant".to_string()),
+            allow_breaking: false,
+        },
+    );
+    assert_eq!(up_magic["status"], "success", "{}", up_magic);
+
+    let rep_bad = check_code_files(root, &["src/magic_svc.py".to_string()]);
+    assert!(
+        rep_bad
+            .unverified_business_rules
+            .iter()
+            .any(|u| u.contains("0.777")),
+        "Undocumented business rule 0.777 must still be flagged: {:?}",
+        rep_bad
+    );
+}
+
+#[test]
+fn test_p1_9_audit_ledger_cli_and_mcp() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/payment")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(
+        root.join("src/payment/bill.py"),
+        "def pay(x: int) -> int:\n    return x * 2\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_bill.py"),
+        "from src.payment.bill import pay\n\ndef test_pay():\n    assert pay(3) == 6\n",
+    )
+    .unwrap();
+
+    // 1. ColdWriteBounce -> COLD_WRITE_BOUNCE
+    let write_cold = serde_json::json!({
+        "agent_role": "coder",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "src/payment/bill.py", "content": "def pay(x): return x\n" }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &write_cold).exit_code, 2);
+
+    // 2. Role block -> ROLE_FIREWALL_VIOLATION
+    let bad_role = serde_json::json!({
+        "agent_role": "coder",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "tests/test_bill.py", "content": "assert True\n" }
+    })
+    .to_string();
+    assert_eq!(run_hook_event(root, "pre-tool", &bad_role).exit_code, 2);
+
+    // 3. Mutation proof -> MUTATION_PROOF_RECORDED
+    let _ = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:pay",
+        "tests/test_bill.py",
+        Some("src/payment/bill.py"),
+        true,
+        4,
+        None,
+    );
+
+    // 4. Check JSONL ledger & CLI `proven audit list` / `proven audit report --markdown --out`
+    let ledger = root.join(".proven/audit_events.jsonl");
+    assert!(ledger.is_file());
+    let list_out = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args(["audit", "list", "--role", "coder", "--json", "--path"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["count"], 2);
+
+    let report_path = root.join("audit_summary.md");
+    let rep_out = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args(["audit", "report", "--markdown", "--out"])
+        .arg(&report_path)
+        .args(["--path"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(rep_out.status.success());
+    let md = fs::read_to_string(&report_path).unwrap();
+    assert!(md.starts_with("# Governance & Mutation Proof Summary"), "{}", md);
+    assert!(md.contains("COLD_WRITE_BOUNCE"), "{}", md);
+    assert!(md.contains("ROLE_FIREWALL_VIOLATION"), "{}", md);
+    assert!(md.contains("MUTATION_PROOF_RECORDED"), "{}", md);
+    assert!(md.contains("TITANIUM"), "{}", md);
+
+    // 5. MCP tool `proven_audit_report`
+    let (mcp_rep, mcp_err) = dispatch_mcp_tool(
+        root,
+        "proven_audit_report",
+        &serde_json::json!({ "markdown": true }),
+    );
+    assert!(!mcp_err);
+    assert!(mcp_rep["events_count"].as_u64().unwrap_or(0) >= 3);
+    assert!(
+        mcp_rep["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("# Governance & Mutation Proof Summary")
+    );
+}
+
+#[test]
+fn test_p1_10_doctor_container_health_checks_cli_and_mcp() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("templates")).unwrap();
+
+    fs::write(
+        root.join("Dockerfile"),
+        "FROM python:3.12-slim\nEXPOSE 8080\nENV PORT=3000\nCMD [\"uvicorn\", \"src.srv:app\", \"--host\", \"localhost\", \"--port\", \"9000\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/srv.py"),
+        "import uvicorn\nGH_TOKEN = \"ghp_abcdefghijklmnopqrstuvwxyz123456\"\nAWS_KEY = \"AKIAIOSFODNN7REALKEY1\"\n\ndef run():\n    uvicorn.run(app, host=\"127.0.0.1\", port=5000)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("templates/index.html"),
+        "<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css\">\n",
+    )
+    .unwrap();
+
+    let cli_doc = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args(["doctor", "--container", "--json", "--path"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(!cli_doc.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&cli_doc.stdout).unwrap();
+    let codes: Vec<&str> = doc_json["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["code"].as_str())
+        .collect();
+    assert!(codes.contains(&"CONTAINER_LOCALHOST_BIND"), "{:?}", codes);
+    assert!(codes.contains(&"CONTAINER_PORT_MISMATCH"), "{:?}", codes);
+    assert!(codes.contains(&"EXTERNAL_CDN_ASSET"), "{:?}", codes);
+    assert!(codes.contains(&"HARDCODED_SECRET_LEAK"), "{:?}", codes);
+
+    // Clean configuration -> 0 container errors
+    fs::write(
+        root.join("Dockerfile"),
+        "FROM python:3.12-slim\nEXPOSE 8080\nENV PORT=8080\nCMD [\"uvicorn\", \"src.srv:app\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/srv.py"),
+        "import os, uvicorn\n\ndef run():\n    uvicorn.run(app, host=\"0.0.0.0\", port=int(os.environ.get(\"PORT\", 8080)))\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("templates/index.html"),
+        "<link rel=\"stylesheet\" href=\"/static/app.css\">\n",
+    )
+    .unwrap();
+
+    let (mcp_doc, mcp_err) = dispatch_mcp_tool(
+        root,
+        "proven_doctor",
+        &serde_json::json!({ "action": "audit", "container": true }),
+    );
+    assert!(!mcp_err, "{}", mcp_doc);
+    assert_eq!(mcp_doc["error_count"], 0);
+}
+
+#[test]
+fn test_p1_11_crlf_paths_noisy_dirs_scan_and_toml_warnings() {
+    // 1. normalized_ast_sha256 invariant to CRLF, comments, and formatting
+    let lf_src = "def add(x: int) -> int:\n    # doc note\n    return x + 1\n";
+    let crlf_src = "def add(x: int) -> int:\r\n    # different comment\r\n\r\n    return x + 1\r\n";
+    assert_eq!(
+        proven::config::normalized_ast_sha256(lf_src, "python"),
+        proven::config::normalized_ast_sha256(crlf_src, "python")
+    );
+
+    // 2. is_noisy_dir preserves nested `src/env` and `internal/build`, skips root `env` and `build`
+    assert!(is_noisy_dir("env", "env"));
+    assert!(is_noisy_dir("build", "build"));
+    assert!(!is_noisy_dir("env", "src/env"));
+    assert!(!is_noisy_dir("build", "internal/build"));
+    assert!(!is_noisy_dir("dist", "app/dist"));
+
+    // 3. sanitize_repo_relative_path accepts absolute paths inside repo including non-existent nested dirs
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src/env")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    let new_abs = root.join("src/new_pkg/sub_mod.py");
+    let sanitized = sanitize_repo_relative_path(root, &new_abs.to_string_lossy());
+    assert_eq!(sanitized.as_deref(), Some("src/new_pkg/sub_mod.py"));
+    assert!(sanitize_repo_relative_path(root, "../escape.py").is_none());
+
+    // 4. CRLF test_file_sha256 parity + repo without `main` branch + verified fn filtered from `proven scan` + invalid proven.toml warning
+    fs::write(root.join("proven.toml"), "[gate\nbroken_toml = ").unwrap();
+    fs::write(
+        root.join("src/env/cfg.py"),
+        "def load_port() -> int:\n    return 8080\n",
+    )
+    .unwrap();
+    let lf_test = "from src.env.cfg import load_port\n\ndef test_port():\n    assert load_port() == 8080\n";
+    fs::write(root.join("tests/test_cfg.py"), lf_test).unwrap();
+
+    assert_eq!(
+        MicroMutationGate::verify_proof(
+            root,
+            "FUNC:load_port",
+            "tests/test_cfg.py",
+            Some("src/env/cfg.py"),
+            true,
+            4,
+            None,
+        )
+        .proof_grade,
+        "TITANIUM"
+    );
+    let h_lf = load_test_graph_store(root).bindings[0]
+        .test_file_sha256
+        .clone();
+
+    // Rewrite test file with CRLF -> verify_proof updates binding with identical test_file_sha256
+    fs::write(root.join("tests/test_cfg.py"), lf_test.replace('\n', "\r\n")).unwrap();
+    let _ = MicroMutationGate::verify_proof(
+        root,
+        "FUNC:load_port",
+        "tests/test_cfg.py",
+        Some("src/env/cfg.py"),
+        true,
+        4,
+        None,
+    );
+    let h_crlf = load_test_graph_store(root).bindings[0]
+        .test_file_sha256
+        .clone();
+    assert_eq!(h_lf, h_crlf, "test_file_sha256 must normalize CRLF -> LF");
+
+    // Also add a function certified ONLY in SessionState.verified_targets using non-FUNC: `<rel>::<fn_name>` key
+    let session_only_src = "def helper_session(x: int) -> int:\n    return x + 1\n";
+    fs::write(root.join("src/env/session_only.py"), session_only_src).unwrap();
+    let sess_hash = proven::config::normalized_ast_sha256(session_only_src.trim_end(), "python");
+    let mut sess_st = SessionState::load(root);
+    sess_st.verified_targets.insert(
+        "src/env/session_only.py::helper_session".to_string(),
+        format!("TITANIUM:{}", sess_hash),
+    );
+    sess_st.save(root).unwrap();
+
+    // Initialize git repo on `trunk` branch (no `main` branch!)
+    let _ = Command::new("git")
+        .args(["init", "-b", "trunk"])
+        .current_dir(root)
+        .output();
+    let _ = Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(root)
+        .output();
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Tester"])
+        .current_dir(root)
+        .output();
+    let _ = Command::new("git")
+        .args(["add", "."])
+        .current_dir(root)
+        .output();
+    let _ = Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(root)
+        .output();
+
+    let scan_res = scan_repository_changes_with_options(root, "main", "HEAD", true);
+    assert_eq!(scan_res["status"], "success", "{}", scan_res);
+    let missing = scan_res["missing_coverage"].as_array().unwrap();
+    assert!(
+        !missing.iter().any(|m| m["symbol"] == "FUNC:load_port"),
+        "Verified function matching ast_sha256 must be excluded from missing_coverage: {:?}",
+        missing
+    );
+    assert!(
+        !missing.iter().any(|m| m["symbol"] == "FUNC:helper_session"),
+        "Function certified in SessionState.verified_targets (`<rel>::<fn_name>`) must be excluded from missing_coverage: {:?}",
+        missing
+    );
+    let fan_tasks = scan_res["fan_out_tasks"].as_array().unwrap();
+    assert!(
+        !fan_tasks
+            .iter()
+            .any(|t| t["target_id"] == "FUNC:helper_session"),
+        "Function certified in SessionState.verified_targets (`<rel>::<fn_name>`) must be excluded from fan_out_tasks: {:?}",
+        fan_tasks
+    );
+    let warnings = scan_res["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("INVALID_PROVEN_TOML")),
+        "Invalid proven.toml must emit INVALID_PROVEN_TOML warning: {:?}",
+        warnings
+    );
+}
+
+#[test]
+fn test_p1_12_predict_impact_direction_graph_rag_prompt_and_strict_flags() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(
+        root.join("src/leaf.py"),
+        "def leaf_compute(x: int) -> int:\n    if x < 0:\n        return 0\n    return x * 3\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/service.py"),
+        "from src.leaf import leaf_compute\n\ndef service_process(x: int) -> int:\n    return leaf_compute(x) + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/api.py"),
+        "from src.service import service_process\n\ndef api_handler(x: int) -> int:\n    return service_process(x)\n",
+    )
+    .unwrap();
+
+    // 1. predict_impact traverses incoming dependency edges (callers), NOT defines/metadata or callees
+    let impact = CodeGraphRAG::predict_impact(root, "FUNC:leaf_compute", "deterministic");
+    let direct_syms: Vec<&str> = impact
+        .direct_dependents
+        .iter()
+        .map(|d| d.symbol.as_str())
+        .collect();
+    let latent_syms: Vec<&str> = impact
+        .latent_risk_candidates
+        .iter()
+        .map(|d| d.symbol.as_str())
+        .collect();
+    assert!(
+        direct_syms.contains(&"FUNC:service_process"),
+        "Expected incoming caller FUNC:service_process in direct_dependents: {:?}",
+        direct_syms
+    );
+    assert!(
+        !direct_syms.iter().any(|s| s.starts_with("FILE:")),
+        "FILE defines edges must be excluded from direct_dependents: {:?}",
+        direct_syms
+    );
+    assert!(
+        latent_syms.contains(&"FUNC:api_handler"),
+        "Expected 2-hop incoming caller FUNC:api_handler in latent_risk_candidates: {:?}",
+        latent_syms
+    );
+
+    // 2. graph_rag_prompt includes callers, callees, and 2-hop neighbors within 120-token budget
+    let ctx = extract_scoped_context(root, Some("FUNC:service_process"), Some("src/service.py"), true);
+    let prompt = ctx.graph_rag_prompt.as_deref().unwrap_or("");
+    assert!(prompt.contains("api_handler"), "prompt={}", prompt);
+    assert!(prompt.contains("leaf_compute"), "prompt={}", prompt);
+    assert!(prompt.len() <= 480, "prompt exceeded 120-token (~480 char) budget: {}", prompt.len());
+
+    // 3. CLI `--strict` / `--fail-on-error` on `check-code` and `verify-proof`
+    fs::write(
+        root.join("src/bad_code.py"),
+        "def magic_calc(x: int) -> float:\n    # TODO: implement magic\n    return x * 0.137\n",
+    )
+    .unwrap();
+    let check_nonstrict = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args(["check-code", "--files", "src/bad_code.py", "--json", "--path"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(check_nonstrict.status.code(), Some(0));
+
+    let check_strict = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args(["check-code", "--files", "src/bad_code.py", "--strict", "--json", "--path"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(check_strict.status.code(), Some(1));
+
+    fs::write(
+        root.join("tests/test_leaf_weak.py"),
+        "from src.leaf import leaf_compute\n\ndef test_weak():\n    assert isinstance(leaf_compute(5), int)\n",
+    )
+    .unwrap();
+    let vp_nonstrict = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args([
+            "verify-proof",
+            "--target",
+            "FUNC:leaf_compute",
+            "--test",
+            "tests/test_leaf_weak.py",
+            "--file",
+            "src/leaf.py",
+            "--mutation-check",
+            "--json",
+            "--path",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(vp_nonstrict.status.code(), Some(0));
+
+    let vp_strict = Command::new(env!("CARGO_BIN_EXE_proven"))
+        .args([
+            "verify-proof",
+            "--target",
+            "FUNC:leaf_compute",
+            "--test",
+            "tests/test_leaf_weak.py",
+            "--file",
+            "src/leaf.py",
+            "--mutation-check",
+            "--fail-on-error",
+            "--json",
+            "--path",
+        ])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(vp_strict.status.code(), Some(1));
+}
 

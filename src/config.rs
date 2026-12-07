@@ -1,11 +1,14 @@
 use crate::models::SpecLockEntry;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::{self, ThreadId};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LayerRule {
@@ -321,7 +324,521 @@ pub fn glob_matches(pattern: &str, candidate_rel_path: &str) -> bool {
     Regex::new(&rx).map(|re| re.is_match(&cand)).unwrap_or(false)
 }
 
+pub fn normalize_line_endings(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+fn is_ident_byte_for_ast(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_non_quote_apostrophe_for_ast(bytes: &[u8], i: usize) -> bool {
+    if bytes.get(i) != Some(&b'\'') {
+        return false;
+    }
+    if i > 0
+        && bytes[i - 1].is_ascii_digit()
+        && !(i >= 2 && matches!(bytes[i - 2], b'u' | b'U') && bytes[i - 1] == b'8')
+        && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+    {
+        return true;
+    }
+    if i > 0 && is_ident_byte_for_ast(bytes[i - 1]) {
+        return false;
+    }
+    let Some(&next) = bytes.get(i + 1) else {
+        return false;
+    };
+    if !(next.is_ascii_alphabetic() || next == b'_') {
+        return false;
+    }
+    let mut end = i + 2;
+    while end < bytes.len() && is_ident_byte_for_ast(bytes[end]) {
+        end += 1;
+    }
+    if bytes.get(end) == Some(&b'\'') {
+        return false;
+    }
+    let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+    if prev == Some(b'&') {
+        return true;
+    }
+    if prev == Some(b'<') && matches!(bytes.get(end), Some(b'>' | b',' | b':')) {
+        return true;
+    }
+    if bytes.get(end) == Some(&b':')
+        && prev.is_none_or(|p| p.is_ascii_whitespace() || matches!(p, b'{' | b';' | b','))
+    {
+        return true;
+    }
+    let rest = &bytes[end..];
+    let mut k = 0;
+    let mut next_unescaped_quote = None;
+    while k < rest.len() {
+        if rest[k] == b'\\' {
+            k += 2;
+            continue;
+        }
+        if rest[k] == b'\n' {
+            break;
+        }
+        if rest[k] == b'\'' {
+            next_unescaped_quote = Some(k);
+            break;
+        }
+        k += 1;
+    }
+    match next_unescaped_quote {
+        None => true,
+        Some(qk)
+            if rest
+                .get(qk + 1)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn strip_python_comments_preserving_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_quote: Option<&[u8]> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(delim) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(b);
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if i + delim.len() <= bytes.len() && &bytes[i..i + delim.len()] == delim {
+                out.extend_from_slice(delim);
+                in_quote = None;
+                i += delim.len();
+                continue;
+            }
+            out.push(b);
+            i += 1;
+        } else {
+            if b == b'#' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+                out.extend_from_slice(b"\"\"\"");
+                in_quote = Some(b"\"\"\"");
+                i += 3;
+                continue;
+            }
+            if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"'''" {
+                out.extend_from_slice(b"'''");
+                in_quote = Some(b"'''");
+                i += 3;
+                continue;
+            }
+            if b == b'"' {
+                out.push(b);
+                in_quote = Some(b"\"");
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                out.push(b);
+                in_quote = Some(b"'");
+                i += 1;
+                continue;
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_brace_comments_preserving_strings(src: &str, lang: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    let is_go = lang.trim().eq_ignore_ascii_case("go");
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() && !(is_go && q == b'`') {
+                out.push(b);
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            out.push(b);
+            if b == q || (q == b'\'' && b == b'\n') {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                let prev_ident = out.last().copied().is_some_and(is_ident_byte_for_ast);
+                i += 2;
+                let mut saw_newline = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                        saw_newline = true;
+                        i += 1;
+                        continue;
+                    }
+                    if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !saw_newline
+                    && prev_ident
+                    && bytes.get(i).copied().is_some_and(is_ident_byte_for_ast)
+                {
+                    out.push(b' ');
+                }
+                continue;
+            }
+        }
+
+        if b == b'"' || b == b'`' {
+            out.push(b);
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !is_non_quote_apostrophe_for_ast(bytes, i) {
+            out.push(b);
+            in_quote = Some(b'\'');
+            i += 1;
+            continue;
+        }
+
+        out.push(b);
+        i += 1;
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Computes a formatting-, CRLF-, and comment-invariant SHA-256 hex digest of source code.
+pub fn normalized_ast_sha256(source: &str, lang: &str) -> String {
+    let lf = normalize_line_endings(source);
+    let is_python = matches!(lang.trim().to_ascii_lowercase().as_str(), "python" | "py");
+    let stripped = if is_python {
+        strip_python_comments_preserving_strings(&lf)
+    } else {
+        strip_brace_comments_preserving_strings(&lf, lang)
+    };
+    let normalized = stripped
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    sha256_hex(normalized.as_bytes())
+}
+
+pub fn normalize_agent_role(raw: &str) -> Option<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() || matches!(norm.as_str(), "single" | "default" | "none") {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+pub fn current_agent_role() -> Option<String> {
+    std::env::var("PROVEN_AGENT_ROLE")
+        .ok()
+        .and_then(|s| normalize_agent_role(&s))
+}
+
+pub fn sanitize_seat_id(raw: &str) -> Option<String> {
+    let sanitized: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if sanitized.is_empty()
+        || matches!(
+            sanitized.to_ascii_lowercase().as_str(),
+            "single" | "default" | "none"
+        )
+    {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
+pub fn current_seat_id() -> Option<String> {
+    if let Ok(raw) = std::env::var("PROVEN_SEAT_ID")
+        && let Some(seat) = sanitize_seat_id(&raw)
+    {
+        return Some(seat);
+    }
+    current_agent_role()
+}
+
+pub fn resolve_state_dir(repo_path: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(repo_path.join(p))
+    }
+}
+
+pub fn proven_state_dir(repo_path: &Path) -> Option<PathBuf> {
+    let raw = std::env::var("PROVEN_STATE_DIR").ok()?;
+    resolve_state_dir(repo_path, &raw)
+}
+
+pub fn proven_dot_dir(repo_path: &Path) -> PathBuf {
+    proven_state_dir(repo_path).unwrap_or_else(|| repo_path.join(".proven"))
+}
+
+pub fn normalize_specs_rel(specs_dir: &str) -> String {
+    let norm = normalize_rel_path(specs_dir);
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "docs/specs".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn proven_specs_dir(repo_path: &Path, cfg: &ProvenConfig) -> PathBuf {
+    if let Some(state_dir) = proven_state_dir(repo_path) {
+        state_dir.join("specs")
+    } else {
+        repo_path.join(normalize_specs_rel(&cfg.project.specs_dir))
+    }
+}
+
+pub fn read_specs_roots(repo_path: &Path, cfg: &ProvenConfig) -> Vec<PathBuf> {
+    let primary = proven_specs_dir(repo_path, cfg);
+    let mut roots = vec![primary.clone()];
+    if proven_state_dir(repo_path).is_some() {
+        let fallback = repo_path.join(normalize_specs_rel(&cfg.project.specs_dir));
+        if fallback != primary {
+            roots.push(fallback);
+        }
+    }
+    roots
+}
+
+type IntraLockTable = (Mutex<HashMap<PathBuf, (ThreadId, usize)>>, Condvar);
+static INTRA_FILE_LOCKS: OnceLock<IntraLockTable> = OnceLock::new();
+
+/// Cross-platform reentrant intra-process + inter-process file lock guard.
+pub struct FileLockGuard {
+    lock_key: PathBuf,
+    lock_file: Option<PathBuf>,
+    is_outer: bool,
+}
+
+impl FileLockGuard {
+    pub fn acquire(repo_path: &Path, lock_name: &str) -> Self {
+        let dot_dir = proven_dot_dir(repo_path);
+        let _ = fs::create_dir_all(&dot_dir);
+        let canon_dir = dot_dir.canonicalize().unwrap_or_else(|_| dot_dir.clone());
+        let clean_name = Path::new(lock_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".proven.lock");
+        let lock_key = canon_dir.join(clean_name);
+        let lock_path = dot_dir.join(clean_name);
+
+        let (table_lock, cvar) =
+            INTRA_FILE_LOCKS.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()));
+        let tid = thread::current().id();
+
+        let is_outer = {
+            let mut guard = match table_lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            loop {
+                match guard.get(&lock_key).copied() {
+                    Some((owner, _)) if owner != tid => {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                    }
+                    Some((_, depth)) => {
+                        guard.insert(lock_key.clone(), (tid, depth + 1));
+                        break false;
+                    }
+                    None => {
+                        guard.insert(lock_key.clone(), (tid, 1));
+                        break true;
+                    }
+                }
+            }
+        };
+
+        if !is_outer {
+            return Self {
+                lock_key,
+                lock_file: None,
+                is_outer: false,
+            };
+        }
+
+        let start = Instant::now();
+        let mut acquired_file = false;
+        while start.elapsed() < Duration::from_secs(30) {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    acquired_file = true;
+                    break;
+                }
+                Err(_) => {
+                    if let Ok(meta) = fs::metadata(&lock_path)
+                        && let Ok(modified) = meta.modified()
+                        && SystemTime::now()
+                            .duration_since(modified)
+                            .unwrap_or(Duration::ZERO)
+                            > Duration::from_secs(60)
+                    {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+
+        Self {
+            lock_key,
+            lock_file: if acquired_file { Some(lock_path) } else { None },
+            is_outer: true,
+        }
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        if self.is_outer
+            && let Some(ref lock_path) = self.lock_file
+        {
+            let _ = fs::remove_file(lock_path);
+        }
+        if let Some((table_lock, cvar)) = INTRA_FILE_LOCKS.get() {
+            let mut guard = match table_lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let should_notify = match guard.get(&self.lock_key).copied() {
+                Some((owner, depth)) if owner == thread::current().id() => {
+                    if depth > 1 {
+                        guard.insert(self.lock_key.clone(), (owner, depth - 1));
+                        false
+                    } else {
+                        guard.remove(&self.lock_key);
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if should_notify {
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+pub fn atomic_write_locked(
+    repo_path: &Path,
+    lock_name: &str,
+    target: &Path,
+    content: &str,
+) -> Result<(), String> {
+    let _guard = FileLockGuard::acquire(repo_path, lock_name);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
+    }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("proven_tmp");
+    let tmp_name = format!("{}.tmp.{}.{}", base_name, std::process::id(), seq);
+    let tmp_path = match target.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    fs::write(&tmp_path, content)
+        .map_err(|e| format!("Failed to write temp file {}: {}", tmp_path.display(), e))?;
+
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp_path, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let is_transient = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(5);
+                last_err = Some(e);
+                if attempt < 3 && is_transient {
+                    thread::sleep(Duration::from_millis(15 * (attempt as u64 + 1)));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!(
+        "Failed to rename temp file to {}: {}",
+        target.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
+}
+
 pub fn ensure_proven_gitignore(repo_path: &Path) {
+    if proven_state_dir(repo_path).is_some() {
+        return;
+    }
     let proven_dir = repo_path.join(".proven");
     if fs::create_dir_all(&proven_dir).is_err() {
         return;
@@ -332,11 +849,13 @@ pub fn ensure_proven_gitignore(repo_path: &Path) {
             "# Ephemeral local caches and session state (never commit)\n",
             "ast_index.json\n",
             "session_state.json\n",
+            "session_state*.json\n",
             "agent_skill_edges_ephemeral.json\n",
             "memory.json\n",
             "memory_cls.json\n",
             "graph.cache\n",
             "repo_mutation.lock\n",
+            ".mutation.lock\n",
             "mut_target/\n",
             "benchmark_arena/\n",
             "\n",
@@ -344,7 +863,28 @@ pub fn ensure_proven_gitignore(repo_path: &Path) {
             "!axioms.md\n",
             "!agent_skill_edges.json\n",
         );
-        let _ = fs::write(&gi_path, content);
+        let _ = atomic_write_locked(repo_path, ".gitignore.lock", &gi_path, content);
+        return;
+    }
+
+    if let Ok(existing) = fs::read_to_string(&gi_path) {
+        let existing_lines: HashSet<&str> = existing.lines().map(str::trim).collect();
+        let required = [".mutation.lock", "session_state*.json"];
+        let missing: Vec<&str> = required
+            .into_iter()
+            .filter(|entry| !existing_lines.contains(*entry))
+            .collect();
+        if !missing.is_empty() {
+            let mut updated = existing;
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            for entry in missing {
+                updated.push_str(entry);
+                updated.push('\n');
+            }
+            let _ = atomic_write_locked(repo_path, ".gitignore.lock", &gi_path, &updated);
+        }
     }
 }
 
@@ -467,12 +1007,10 @@ struct RawProvenToml {
     skills: RawSkillsToml,
 }
 
-impl ProvenConfig {
-    pub fn parse_toml(raw: &str) -> Self {
-        let Ok(parsed) = toml::from_str::<RawProvenToml>(raw) else {
-            return Self::default();
-        };
+static WARNED_TOML_ERRORS: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
 
+impl ProvenConfig {
+    fn from_raw(parsed: RawProvenToml) -> Self {
         let specs_dir = normalize_rel_path(&parsed.project.specs_dir);
         let project = ProjectConfig {
             max_skill_tokens: parsed.project.max_skill_tokens.max(100),
@@ -526,6 +1064,43 @@ impl ProvenConfig {
         }
     }
 
+    pub fn parse_toml_checked(raw: &str) -> Result<Self, String> {
+        let parsed = toml::from_str::<RawProvenToml>(raw)
+            .map_err(|e| format!("Invalid proven.toml syntax: {}", e))?;
+        Ok(Self::from_raw(parsed))
+    }
+
+    pub fn parse_toml(raw: &str) -> Self {
+        Self::parse_toml_checked(raw).unwrap_or_default()
+    }
+
+    pub fn load_with_warning(repo_path: &Path) -> (Self, Option<String>) {
+        let path = repo_path.join("proven.toml");
+        if !path.is_file() {
+            return (Self::default(), None);
+        }
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!("Failed to read {}: {}", path.display(), e)),
+                );
+            }
+        };
+        match Self::parse_toml_checked(&raw) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => (
+                Self::default(),
+                Some(format!(
+                    "{} (in {}): falling back to default ProvenConfig",
+                    err,
+                    path.display()
+                )),
+            ),
+        }
+    }
+
     pub fn to_toml(&self) -> String {
         let raw = RawProvenToml {
             project: RawProjectToml {
@@ -560,12 +1135,24 @@ impl ProvenConfig {
     }
 
     pub fn load(repo_path: &Path) -> Self {
-        let path = repo_path.join("proven.toml");
-        if let Ok(raw) = fs::read_to_string(&path) {
-            Self::parse_toml(&raw)
-        } else {
-            Self::default()
+        let (cfg, warn_opt) = Self::load_with_warning(repo_path);
+        if let Some(warn) = warn_opt {
+            let path = repo_path.join("proven.toml");
+            let key_path = path.canonicalize().unwrap_or(path);
+            let key = (key_path, sha256_hex(warn.as_bytes()));
+            let cache = WARNED_TOML_ERRORS.get_or_init(|| Mutex::new(HashSet::new()));
+            let mut guard = match cache.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.len() >= 4096 {
+                guard.clear();
+            }
+            if guard.insert(key) {
+                eprintln!("[proven][WARN] {}", warn);
+            }
         }
+        cfg
     }
 
     pub fn save(&self, repo_path: &Path) -> Result<(), String> {
@@ -575,12 +1162,30 @@ impl ProvenConfig {
 }
 
 impl SessionState {
-    fn state_path(repo_path: &Path) -> std::path::PathBuf {
-        repo_path.join(".proven").join("session_state.json")
+    fn state_filename() -> String {
+        match current_seat_id() {
+            Some(seat) => format!("session_state.{}.json", seat),
+            None => "session_state.json".to_string(),
+        }
+    }
+
+    fn lock_name() -> String {
+        match current_seat_id() {
+            Some(seat) => format!(".session_state.{}.lock", seat),
+            None => ".session_state.lock".to_string(),
+        }
+    }
+
+    fn state_path(repo_path: &Path) -> PathBuf {
+        proven_dot_dir(repo_path).join(Self::state_filename())
     }
 
     pub fn load(repo_path: &Path) -> Self {
         let p = Self::state_path(repo_path);
+        if !p.is_file() {
+            return Self::default();
+        }
+        let _guard = FileLockGuard::acquire(repo_path, &Self::lock_name());
         if let Ok(raw) = fs::read_to_string(&p)
             && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
         {
@@ -592,27 +1197,19 @@ impl SessionState {
     pub fn save(&self, repo_path: &Path) -> Result<(), String> {
         ensure_proven_gitignore(repo_path);
         let p = Self::state_path(repo_path);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create .proven directory: {}", e))?;
-        }
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let body = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Failed to serialize session_state.json: {}", e))?;
-        let tmp_p = p.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
-        if fs::write(&tmp_p, &body).is_ok() && fs::rename(&tmp_p, &p).is_ok() {
-            return Ok(());
-        }
-        let _ = fs::remove_file(&tmp_p);
-        fs::write(&p, body).map_err(|e| format!("Failed to write session_state.json: {}", e))
+            .map_err(|e| format!("Failed to serialize {}: {}", Self::state_filename(), e))?;
+        atomic_write_locked(repo_path, &Self::lock_name(), &p, &body)
     }
 
     pub fn reset(repo_path: &Path) -> Result<(), String> {
         let p = Self::state_path(repo_path);
         if p.exists() {
-            fs::remove_file(&p)
-                .map_err(|e| format!("Failed to reset session_state.json: {}", e))?;
+            let _guard = FileLockGuard::acquire(repo_path, &Self::lock_name());
+            if p.exists() {
+                fs::remove_file(&p)
+                    .map_err(|e| format!("Failed to reset {}: {}", Self::state_filename(), e))?;
+            }
         }
         Ok(())
     }
@@ -675,5 +1272,97 @@ reason = "API must call repository layer"
         let serialized = parsed.to_toml();
         let reparsed = ProvenConfig::parse_toml(&serialized);
         assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn test_role_seat_and_state_dir_helpers() {
+        assert_eq!(normalize_agent_role("Architect"), Some("architect".to_string()));
+        assert_eq!(normalize_agent_role("VERIFIER_BLIND"), Some("verifier_blind".to_string()));
+        assert_eq!(normalize_agent_role("single"), None);
+        assert_eq!(normalize_agent_role("Default"), None);
+        assert_eq!(normalize_agent_role("none"), None);
+        assert_eq!(normalize_agent_role("   "), None);
+
+        assert_eq!(sanitize_seat_id("seat-1_A"), Some("seat-1_A".to_string()));
+        assert_eq!(sanitize_seat_id("../bad/seat!"), Some("badseat".to_string()));
+        assert_eq!(sanitize_seat_id("   "), None);
+        assert_eq!(sanitize_seat_id("default"), None);
+
+        let repo = Path::new("repo_root");
+        assert_eq!(resolve_state_dir(repo, ""), None);
+        assert_eq!(
+            resolve_state_dir(repo, "state/out"),
+            Some(repo.join("state/out"))
+        );
+    }
+
+    #[test]
+    fn test_normalized_ast_sha256_invariants() {
+        let py_a = "def calc(x):\r\n    # comment\r\n\r\n    return x + 1  # trailing\r\n";
+        let py_b = "def calc(x):\n  return x + 1\n";
+        assert_eq!(
+            normalized_ast_sha256(py_a, "python"),
+            normalized_ast_sha256(py_b, "python")
+        );
+
+        let py_str_a = "def f():\n    return \"# keep me\"\n";
+        let py_str_b = "def f():\n    return \"\"\n";
+        assert_ne!(
+            normalized_ast_sha256(py_str_a, "python"),
+            normalized_ast_sha256(py_str_b, "python")
+        );
+
+        let rs_a = "fn f<'a>(s: &'a str) -> &'a str {\r\n    // line comment\r\n    /* block\r\n       comment */\r\n    s\r\n}\r\n";
+        let rs_b = "fn f<'a>(s: &'a str) -> &'a str {\n  s\n}\n";
+        assert_eq!(
+            normalized_ast_sha256(rs_a, "rust"),
+            normalized_ast_sha256(rs_b, "rust")
+        );
+
+        let js_url = "function u() {\r\n    return \"https://example.com//path\"; // c\r\n}";
+        let js_url_b = "function u() {\n  return \"https://example.com//path\";\n}";
+        assert_eq!(
+            normalized_ast_sha256(js_url, "javascript"),
+            normalized_ast_sha256(js_url_b, "javascript")
+        );
+    }
+
+    #[test]
+    fn test_proven_toml_checked_and_warning() {
+        let err = ProvenConfig::parse_toml_checked("[project\nbad = ").err();
+        assert!(err.is_some());
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+        fs::write(repo.join("proven.toml"), "[gate\nbroken = ").expect("write bad toml");
+        let (cfg, warn) = ProvenConfig::load_with_warning(repo);
+        assert_eq!(cfg, ProvenConfig::default());
+        assert!(warn.is_some());
+        let loaded = ProvenConfig::load(repo);
+        assert_eq!(loaded, ProvenConfig::default());
+    }
+
+    #[test]
+    fn test_file_lock_reentrant_atomic_write_and_gitignore() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+
+        let _outer = FileLockGuard::acquire(repo, ".test.lock");
+        let _inner = FileLockGuard::acquire(repo, ".test.lock");
+        let target = repo.join(".proven").join("sample.txt");
+        atomic_write_locked(repo, ".test.lock", &target, "hello atomic").expect("atomic write");
+        assert_eq!(fs::read_to_string(&target).expect("read"), "hello atomic");
+        drop(_inner);
+        drop(_outer);
+
+        let gi = repo.join(".proven").join(".gitignore");
+        fs::write(&gi, "ast_index.json\n").expect("write old gitignore");
+        ensure_proven_gitignore(repo);
+        let content = fs::read_to_string(&gi).expect("read updated gitignore");
+        assert!(content.contains(".mutation.lock"));
+        assert!(content.contains("session_state*.json"));
+        ensure_proven_gitignore(repo);
+        let content2 = fs::read_to_string(&gi).expect("read idempotent gitignore");
+        assert_eq!(content, content2);
     }
 }

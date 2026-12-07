@@ -443,6 +443,11 @@ pub fn find_matching_function<'a>(
     }
 
     // Pass 2: Dot-qualified suffix match (`.short_sym`) or bare `short_sym` (for brace languages)
+    // Never strip an explicit `Class.` prefix to match a different class (`ClassB.method`) or bare function.
+    if clean_sym.contains('.') {
+        return None;
+    }
+
     let dot_suffix = format!(".{}", short_sym);
     if let Some(dot_match) = functions
         .iter()
@@ -458,15 +463,64 @@ pub fn find_matching_function<'a>(
         .max_by(prefer_impl)
 }
 
+fn has_windows_drive_prefix(norm: &str) -> bool {
+    let bytes = norm.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn sanitize_absolute_repo_path(repo_path: &Path, raw: &str) -> Option<String> {
+    let cand_path = Path::new(raw);
+    for comp in cand_path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return None;
+        }
+    }
+    let canon_repo = repo_path.canonicalize().ok()?;
+    let mut probe = cand_path;
+    let mut trailing: Vec<std::ffi::OsString> = Vec::new();
+    while !probe.exists() && fs::symlink_metadata(probe).is_err() {
+        let name = probe.file_name()?.to_os_string();
+        trailing.push(name);
+        probe = probe.parent()?;
+    }
+    let mut resolved = probe.canonicalize().ok()?;
+    for part in trailing.into_iter().rev() {
+        resolved.push(part);
+    }
+    if !resolved.starts_with(&canon_repo) {
+        return None;
+    }
+    let rel = resolved.strip_prefix(&canon_repo).ok()?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let cleaned = rel_str.trim_start_matches("./").trim_start_matches('/').to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 /// Security boundary: ensures `candidate` is a strictly relative path inside `repo_path`
-/// with zero `..` traversal, zero drive/root prefixes, and no symlink escape outside `repo_path`.
+/// with zero `..` traversal, zero external root escape, and no symlink escape outside `repo_path`.
+/// Absolute paths inside `repo_path` (including non-existent new files) are normalized to repo-relative.
 pub fn sanitize_repo_relative_path(repo_path: &Path, candidate: &str) -> Option<String> {
     let trimmed = candidate.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
     let norm = trimmed.replace('\\', "/");
-    if norm.starts_with('/') || norm.contains(':') {
+    let cand_path = Path::new(trimmed);
+    let is_rooted = cand_path.is_absolute()
+        || norm.starts_with('/')
+        || has_windows_drive_prefix(&norm)
+        || cand_path
+            .components()
+            .next()
+            .is_some_and(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+    if is_rooted {
+        return sanitize_absolute_repo_path(repo_path, trimmed);
+    }
+    if norm.contains(':') {
         return None;
     }
     let rel_path = Path::new(&norm);
@@ -512,7 +566,14 @@ pub fn sanitize_repo_relative_path(repo_path: &Path, candidate: &str) -> Option<
             }
         }
     }
-    let cleaned = norm.trim_start_matches("./").to_string();
+    let parts: Vec<String> = rel_path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let cleaned = parts.join("/");
     if cleaned.is_empty() {
         None
     } else {
@@ -530,13 +591,11 @@ pub fn is_safe_git_ref(git_ref: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '~' | '^' | '-'))
 }
 
-const NOISY_DIRS: &[&str] = &[
+const ALWAYS_NOISY_DIRS: &[&str] = &[
     ".git",
     ".hg",
     ".svn",
     ".venv",
-    "venv",
-    "env",
     ".env",
     "__pycache__",
     ".pytest_cache",
@@ -547,47 +606,78 @@ const NOISY_DIRS: &[&str] = &[
     "node_modules",
     "bower_components",
     "target",
-    "build",
-    "dist",
-    "out",
     ".next",
     ".nuxt",
     ".svelte-kit",
-    "vendor",
-    "third_party",
     "site-packages",
     ".proven",
     ".softgnn",
-    "data_output",
     "temp_dirty",
     ".idea",
     ".vscode",
-    "coverage",
     "htmlcov",
 ];
 
-pub fn is_noisy_dir(dir_name: &str, rel_path: &str) -> bool {
-    let lower = dir_name.to_lowercase();
-    if NOISY_DIRS.contains(&lower.as_str())
-        || lower.ends_with(".egg-info")
-        || lower.starts_with("venv_")
-        || lower.starts_with(".venv")
-        || lower.starts_with("temp_dirty")
-    {
-        return true;
+const ROOT_ONLY_NOISY_DIRS: &[&str] = &[
+    "env",
+    "venv",
+    "build",
+    "dist",
+    "out",
+    "vendor",
+    "third_party",
+    "data_output",
+    "coverage",
+];
+
+const SOURCE_CONTAINER_DIRS: &[&str] = &["src", "internal", "app", "lib", "pkg"];
+
+fn is_always_noisy_part(part: &str) -> bool {
+    ALWAYS_NOISY_DIRS.contains(&part)
+        || part.ends_with(".egg-info")
+        || part.starts_with("venv_")
+        || part.starts_with(".venv")
+        || part.starts_with("temp_dirty")
+}
+
+pub(crate) fn is_noisy_rel_dir(rel_path: &str) -> bool {
+    let norm = rel_path
+        .replace('\\', "/")
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
     }
-    let norm_rel = rel_path.replace('\\', "/").to_lowercase();
-    for part in norm_rel.split('/') {
-        if NOISY_DIRS.contains(&part)
-            || part.ends_with(".egg-info")
-            || part.starts_with("venv_")
-            || part.starts_with(".venv")
-            || part.starts_with("temp_dirty")
-        {
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    for (idx, &part) in parts.iter().enumerate() {
+        if is_always_noisy_part(part) {
             return true;
+        }
+        if ROOT_ONLY_NOISY_DIRS.contains(&part) {
+            let under_source_parent = parts[..idx]
+                .iter()
+                .any(|anc| SOURCE_CONTAINER_DIRS.contains(anc));
+            if idx == 0 || !under_source_parent {
+                return true;
+            }
         }
     }
     false
+}
+
+pub fn is_noisy_dir(dir_name: &str, rel_path: &str) -> bool {
+    let trimmed_rel = rel_path.trim();
+    if trimmed_rel.is_empty() {
+        let lower = dir_name.trim().to_ascii_lowercase();
+        return is_always_noisy_part(&lower) || ROOT_ONLY_NOISY_DIRS.contains(&lower.as_str());
+    }
+    if is_noisy_rel_dir(trimmed_rel) {
+        return true;
+    }
+    let lower_dir = dir_name.trim().to_ascii_lowercase();
+    is_always_noisy_part(&lower_dir)
 }
 
 pub fn detect_language_for_ext(ext: &str) -> Option<&'static str> {
@@ -642,6 +732,8 @@ pub struct ParsedFileSummary {
     pub language: String,
     pub imports: Vec<String>,
     pub classes: Vec<String>,
+    pub class_signatures: HashMap<String, String>,
+    pub class_uses: HashMap<String, Vec<String>>,
     pub functions: Vec<FunctionSpan>,
 }
 
@@ -767,6 +859,8 @@ fn parse_python_source(content: &str, rel_path: &str) -> ParsedFileSummary {
             language: "python".to_string(),
             imports,
             classes,
+            class_signatures: HashMap::new(),
+            class_uses: HashMap::new(),
             functions,
         };
     };
@@ -1012,6 +1106,8 @@ fn parse_python_source(content: &str, rel_path: &str) -> ParsedFileSummary {
         language: "python".to_string(),
         imports,
         classes,
+        class_signatures: HashMap::new(),
+        class_uses: HashMap::new(),
         functions,
     }
 }
@@ -1045,6 +1141,8 @@ fn parse_brace_source(content: &str, rel_path: &str, lang: &str) -> ParsedFileSu
             language: lang.to_string(),
             imports,
             classes,
+            class_signatures: HashMap::new(),
+            class_uses: HashMap::new(),
             functions,
         };
     };
@@ -1203,6 +1301,8 @@ fn parse_brace_source(content: &str, rel_path: &str, lang: &str) -> ParsedFileSu
         language: lang.to_string(),
         imports,
         classes,
+        class_signatures: HashMap::new(),
+        class_uses: HashMap::new(),
         functions,
     }
 }
@@ -1504,6 +1604,197 @@ fn split_ident_words(text: &str) -> Vec<&str> {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+fn resolve_relative_module_path(src_rel: &str, rel_spec: &str) -> String {
+    let src_dir_owned = dir_from_rel(src_rel);
+    let rel_spec_norm = rel_spec.replace('\\', "/");
+    let mut stack: Vec<&str> = src_dir_owned
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for seg in rel_spec_norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    stack.join("/")
+}
+
+fn import_line_targets_file(
+    imp: &str,
+    src_rel: &str,
+    cand_rel: &str,
+    cand_module: &str,
+    cand_stem: &str,
+) -> bool {
+    let norm_imp = imp.trim();
+    if norm_imp.is_empty() || src_rel == cand_rel {
+        return false;
+    }
+    let clean_rel_no_ext = cand_rel
+        .rsplit_once('.')
+        .map(|(lhs, _)| lhs)
+        .unwrap_or(cand_rel)
+        .replace('\\', "/");
+    let full_dotted = clean_rel_no_ext
+        .trim_end_matches("/__init__")
+        .replace('/', ".");
+    let cand_dir = dir_from_rel(cand_rel);
+
+    if let Some(after_from) = norm_imp.strip_prefix("from ") {
+        let mod_raw = after_from.split(" import ").next().unwrap_or("").trim();
+        let sym_spec = after_from.split(" import ").nth(1).unwrap_or("").trim();
+        let leading_dots = mod_raw.chars().take_while(|&c| c == '.').count();
+        if leading_dots > 0 {
+            let src_dir_owned = dir_from_rel(src_rel);
+            let mut base_parts: Vec<&str> = src_dir_owned
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .collect();
+            for _ in 1..leading_dots {
+                base_parts.pop();
+            }
+            let mod_after_dots = mod_raw.trim_start_matches('.');
+            if mod_after_dots.is_empty() {
+                let base_dir = base_parts.join("/");
+                if cand_dir == base_dir && !sym_spec.is_empty() {
+                    let words = split_ident_words(sym_spec);
+                    return words.contains(&cand_stem) || sym_spec.contains('*');
+                }
+                return false;
+            }
+            let rel_mod_path = mod_after_dots.replace('.', "/");
+            if !base_parts.is_empty() {
+                base_parts.push(&rel_mod_path);
+            } else {
+                base_parts = rel_mod_path.split('/').collect();
+            }
+            let target_prefix = base_parts.join("/");
+            return clean_rel_no_ext == target_prefix
+                || clean_rel_no_ext == format!("{}/__init__", target_prefix)
+                || (cand_dir == target_prefix && split_ident_words(sym_spec).contains(&cand_stem));
+        }
+        let mod_spec = mod_raw;
+        if mod_spec.is_empty() {
+            return false;
+        }
+        if cand_module == mod_spec
+            || full_dotted == mod_spec
+            || format!("src.{}", cand_module) == mod_spec
+            || format!("lib.{}", cand_module) == mod_spec
+            || cand_module.ends_with(&format!(".{}", mod_spec))
+        {
+            return true;
+        }
+        let mod_as_dir = mod_spec.replace('.', "/");
+        if (cand_dir == mod_as_dir || cand_dir.ends_with(&format!("/{}", mod_as_dir)))
+            && !sym_spec.is_empty()
+        {
+            let sym_words = split_ident_words(sym_spec);
+            return sym_words.contains(&cand_stem);
+        }
+        return false;
+    }
+
+    if norm_imp.starts_with("#include") {
+        if let Some(q_start) = norm_imp.find('"')
+            && let Some(q_end) = norm_imp[q_start + 1..].find('"')
+        {
+            let inc = norm_imp[q_start + 1..q_start + 1 + q_end].replace('\\', "/");
+            let resolved = resolve_relative_module_path(src_rel, &inc);
+            return cand_rel == resolved
+                || cand_rel == inc
+                || cand_rel.ends_with(&format!("/{}", inc));
+        }
+        return (!cand_stem.is_empty()
+            && (norm_imp.contains(&format!("/{}.", cand_stem))
+                || norm_imp.contains(&format!("<{}.", cand_stem))))
+            || norm_imp.contains(&clean_rel_no_ext);
+    }
+
+    if let Some(after_use) = norm_imp.strip_prefix("use ") {
+        let use_clean = after_use.trim_end_matches(';').trim();
+        if use_clean.starts_with("std::") || use_clean.starts_with("core::") {
+            return false;
+        }
+        let path_part = use_clean.split('{').next().unwrap_or(use_clean);
+        let segs: Vec<&str> = path_part
+            .split("::")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let cand_parent_dir = cand_dir.rsplit('/').next().unwrap_or("");
+        let stem_is_generic = matches!(cand_stem, "mod" | "lib" | "main");
+        if !stem_is_generic && segs.contains(&cand_stem) {
+            return true;
+        }
+        if cand_stem == "mod" && !cand_parent_dir.is_empty() && segs.contains(&cand_parent_dir) {
+            return true;
+        }
+        if let Some(brace_start) = use_clean.find('{') {
+            let inside = &use_clean[brace_start..];
+            let words = split_ident_words(inside);
+            if !stem_is_generic && words.contains(&cand_stem) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if let Some(after_import) = norm_imp.strip_prefix("import ") {
+        let imp_body = after_import.trim_end_matches(';').trim();
+        if let Some((_, from_part)) = imp_body.split_once(" from ") {
+            let from_clean = from_part
+                .trim()
+                .trim_matches(|c| matches!(c, '\'' | '"'));
+            if from_clean.starts_with('.') {
+                let resolved = resolve_relative_module_path(src_rel, from_clean);
+                return clean_rel_no_ext == resolved
+                    || clean_rel_no_ext == format!("{}/index", resolved);
+            }
+            let from_norm = from_clean.trim_start_matches('/');
+            return !from_norm.is_empty()
+                && (clean_rel_no_ext == from_norm
+                    || clean_rel_no_ext == format!("{}/index", from_norm)
+                    || (from_norm.contains('/')
+                        && clean_rel_no_ext.ends_with(&format!("/{}", from_norm))));
+        }
+        if imp_body.starts_with('"') || imp_body.starts_with('`') {
+            let q = imp_body.trim_matches(|c| matches!(c, '"' | '`')).trim();
+            if q.is_empty() {
+                return false;
+            }
+            return !cand_dir.is_empty()
+                && (q == cand_dir || q.ends_with(&format!("/{}", cand_dir)));
+        }
+        if norm_imp.ends_with(';') {
+            return (!cand_module.is_empty() && imp_body.starts_with(cand_module))
+                || (!cand_stem.is_empty() && imp_body.ends_with(&format!(".{}", cand_stem)));
+        }
+        for part in imp_body.split(',') {
+            let mod_tok = part
+                .split(" as ")
+                .next()
+                .unwrap_or(part)
+                .trim();
+            if !mod_tok.is_empty()
+                && (full_dotted == mod_tok
+                    || cand_module == mod_tok
+                    || format!("src.{}", cand_module) == mod_tok
+                    || format!("lib.{}", cand_module) == mod_tok)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    false
 }
 
 fn import_line_targets_symbol(
@@ -1928,7 +2219,7 @@ pub fn build_repo_graph_parallel(repo_path: &Path) -> RepoGraph {
                     module: Some(mod_name.clone()),
                     start_line: None,
                     end_line: None,
-                    signature: None,
+                    signature: summary.class_signatures.get(cls).cloned(),
                 },
             );
             if seen_edges.insert((file_id.clone(), cls_id.clone(), "defines".to_string())) {
@@ -1994,8 +2285,79 @@ pub fn build_repo_graph_parallel(repo_path: &Path) -> RepoGraph {
         }
     }
 
+    let file_meta_list: Vec<(String, String, String, String)> = summaries
+        .iter()
+        .map(|s| {
+            (
+                format!("FILE:{}", s.rel_path),
+                s.rel_path.clone(),
+                module_path_from_rel(&s.rel_path),
+                stem_from_rel(&s.rel_path),
+            )
+        })
+        .collect();
+
     for summary in &summaries {
+        let src_file_id = format!("FILE:{}", summary.rel_path);
+        for imp in &summary.imports {
+            for (dst_file_id, cand_rel, cand_mod, cand_stem) in &file_meta_list {
+                if cand_rel != &summary.rel_path
+                    && import_line_targets_file(
+                        imp,
+                        &summary.rel_path,
+                        cand_rel,
+                        cand_mod,
+                        cand_stem,
+                    )
+                    && seen_edges.insert((
+                        src_file_id.clone(),
+                        dst_file_id.clone(),
+                        "imports".to_string(),
+                    ))
+                {
+                    graph.edges.push(GraphEdge {
+                        src: src_file_id.clone(),
+                        dst: dst_file_id.clone(),
+                        relation: "imports".to_string(),
+                    });
+                }
+            }
+        }
+
         let caller_dir = dir_from_rel(&summary.rel_path);
+        for cls in &summary.classes {
+            if let Some(cls_uses) = summary.class_uses.get(cls) {
+                let cls_count = cls_name_counts.get(cls).copied().unwrap_or(1);
+                let src_cls_id = if cls_count > 1 {
+                    format!("CLASS:{}::{}", summary.rel_path, cls)
+                } else {
+                    format!("CLASS:{}", cls)
+                };
+                for used in cls_uses {
+                    if let Some(dst_id) = symbol_index.resolve(
+                        used,
+                        &summary.rel_path,
+                        &caller_dir,
+                        &summary.language,
+                        Some(cls.as_str()),
+                        &summary.imports,
+                    ) && dst_id != src_cls_id
+                        && seen_edges.insert((
+                            src_cls_id.clone(),
+                            dst_id.clone(),
+                            "uses".to_string(),
+                        ))
+                    {
+                        graph.edges.push(GraphEdge {
+                            src: src_cls_id.clone(),
+                            dst: dst_id,
+                            relation: "uses".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
         for fn_span in &summary.functions {
             let fn_count = fn_name_counts.get(&fn_span.name).copied().unwrap_or(1);
             let src_id = if fn_count > 1 {
@@ -2246,27 +2608,53 @@ pub fn resolve_source_file(repo_path: &Path, target_id: &str, explicit_file: Opt
         return None;
     }
 
-    let index_path = repo_path.join(".proven").join("ast_index.json");
+    let index_path = crate::config::proven_dot_dir(repo_path).join("ast_index.json");
     if let Ok(raw_idx) = fs::read_to_string(&index_path)
         && let Ok(idx_json) = serde_json::from_str::<Value>(&raw_idx)
-            && let Some(map) = idx_json.get("symbol_to_file").and_then(|v| v.as_object()) {
-                for key in [target_id.trim(), sym, short_sym] {
-                    if let Some(rel) = map.get(key).and_then(|v| v.as_str())
-                        && let Some(safe_rel) = sanitize_repo_relative_path(repo_path, rel) {
-                            let abs_p = repo_path.join(&safe_rel);
-                            if let Some(ext) = abs_p.extension().and_then(|s| s.to_str())
-                                && let Some(lang) = detect_language_for_ext(ext)
-                                    && let Some(content) = read_bounded_source_file(&abs_p) {
-                                        let parsed = parse_source_content(&content, &safe_rel, lang);
-                                        if find_matching_function(&parsed.functions, target_id).is_some()
-                                            || parsed.classes.iter().any(|c| c == sym || c == short_sym)
-                                        {
-                                            return Some(safe_rel);
-                                        }
-                                    }
-                        }
+        && let Some(files_map) = idx_json.get("files").and_then(|v| v.as_object())
+        && let Some(map) = idx_json.get("symbol_to_file").and_then(|v| v.as_object())
+    {
+        for key in [target_id.trim(), sym, short_sym] {
+            if let Some(rel) = map.get(key).and_then(|v| v.as_str())
+                && let Some(safe_rel) = sanitize_repo_relative_path(repo_path, rel)
+            {
+                let abs_p = repo_path.join(&safe_rel);
+                let Some(cached_meta) = files_map.get(&safe_rel).and_then(|v| v.as_object()) else {
+                    continue;
+                };
+                let cached_mtime = cached_meta
+                    .get("mtime_ns")
+                    .and_then(|v| v.as_u64().map(u128::from).or_else(|| {
+                        serde_json::from_value::<u128>(v.clone()).ok()
+                    }));
+                let cached_len = cached_meta.get("len").and_then(|v| v.as_u64());
+                let disk_meta = fs::metadata(&abs_p).ok().filter(|m| m.is_file());
+                let (Some(cm), Some(cl), Some(meta)) = (cached_mtime, cached_len, disk_meta) else {
+                    continue;
+                };
+                let disk_mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                if disk_mtime != cm || meta.len() != cl {
+                    continue;
+                }
+                if let Some(ext) = abs_p.extension().and_then(|s| s.to_str())
+                    && let Some(lang) = detect_language_for_ext(ext)
+                    && let Some(content) = read_bounded_source_file(&abs_p)
+                {
+                    let parsed = parse_source_content(&content, &safe_rel, lang);
+                    if find_matching_function(&parsed.functions, target_id).is_some()
+                        || parsed.classes.iter().any(|c| c == sym || c == short_sym)
+                    {
+                        return Some(safe_rel);
+                    }
                 }
             }
+        }
+    }
 
     let mut source_files: Vec<(PathBuf, String, String)> = Vec::new();
     let walker = WalkDir::new(repo_path)
@@ -2316,6 +2704,7 @@ pub fn resolve_source_file(repo_path: &Path, target_id: &str, explicit_file: Opt
         .collect();
 
     let mut symbol_to_file: HashMap<String, String> = HashMap::new();
+    let mut files_meta: HashMap<String, Value> = HashMap::new();
     let mut symbol_priority: HashMap<String, (bool, usize)> = HashMap::new();
     let mut functions_indexed: usize = 0;
     let mut classes_indexed: usize = 0;
@@ -2324,6 +2713,24 @@ pub fn resolve_source_file(repo_path: &Path, target_id: &str, explicit_file: Opt
     let mut best_match: Option<(String, (bool, bool, usize))> = None;
 
     for summary in &summaries {
+        let abs_p = repo_path.join(&summary.rel_path);
+        if let Ok(meta) = fs::metadata(&abs_p)
+            && meta.is_file()
+        {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            files_meta.insert(
+                summary.rel_path.clone(),
+                json!({
+                    "mtime_ns": mtime_ns,
+                    "len": meta.len(),
+                }),
+            );
+        }
         let is_non_test = !is_test_file_path(&summary.rel_path);
         classes_indexed += summary.classes.len();
         functions_indexed += summary.functions.len();
@@ -2388,19 +2795,23 @@ pub fn resolve_source_file(repo_path: &Path, target_id: &str, explicit_file: Opt
 
     let ast_nodes = summaries.len() + classes_indexed + functions_indexed;
     let index_payload = json!({
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "files_indexed": summaries.len(),
         "functions_indexed": functions_indexed,
         "classes_indexed": classes_indexed,
         "ast_nodes": ast_nodes,
         "edges_indexed": edges_indexed,
+        "files": files_meta,
         "symbol_to_file": symbol_to_file,
     });
-    if let Some(parent) = index_path.parent() {
-        let _ = fs::create_dir_all(parent);
-        if let Ok(serialized) = serde_json::to_string(&index_payload) {
-            let _ = fs::write(&index_path, serialized);
-        }
+    crate::config::ensure_proven_gitignore(repo_path);
+    if let Ok(serialized) = serde_json::to_string(&index_payload) {
+        let _ = crate::config::atomic_write_locked(
+            repo_path,
+            ".ast_index.lock",
+            &index_path,
+            &serialized,
+        );
     }
 
     best_match.map(|(rel, _)| rel)
@@ -2902,7 +3313,13 @@ pub fn extract_scoped_context_with_options(
         (String::new(), Vec::new(), None, Vec::new(), None, None, None)
     } else {
         let rag_opt = if include_graph_rag {
-            let rag = CodeGraphRAG::build_prompt_from_scoped(&effective_tid, &raw_callees, 120);
+            let rag = CodeGraphRAG::build_prompt_with_neighbors(
+                repo_path,
+                &effective_tid,
+                &callers,
+                &raw_callees,
+                120,
+            );
             if rag.is_empty() { None } else { Some(rag) }
         } else {
             None
@@ -3075,6 +3492,98 @@ fn push_valid_changed_source_file(repo_path: &Path, candidate: &str, out: &mut V
     }
 }
 
+fn git_ref_exists(repo_path: &Path, git_ref: &str) -> bool {
+    if !is_safe_git_ref(git_ref) {
+        return false;
+    }
+    Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", git_ref])
+        .current_dir(repo_path)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+struct CertLookup<'a> {
+    rel_file: &'a str,
+    live_file_hash: &'a str,
+    live_file_ast_hash: &'a str,
+    test_graph_store: &'a crate::test_graph::TestGraphStore,
+    snapshots: &'a [crate::models::SpecSnapshot],
+    session_state: &'a crate::config::SessionState,
+}
+
+fn is_function_already_certified(
+    fn_span: &FunctionSpan,
+    live_ast_hash: &str,
+    cert: &CertLookup<'_>,
+) -> bool {
+    let norm_rel = crate::config::normalize_rel_path(cert.rel_file);
+    let short_fn = fn_span.name.split('.').next_back().unwrap_or(&fn_span.name);
+    let file_target_id = format!("FILE:{}", norm_rel);
+
+    let certified_in_test_graph = cert.test_graph_store.bindings.iter().any(|b| {
+        if crate::config::normalize_rel_path(&b.source_file) != norm_rel {
+            return false;
+        }
+        if !matches!(b.proof_grade.as_str(), "TITANIUM" | "SILVER") {
+            return false;
+        }
+        if b.symbol_id == file_target_id {
+            b.ast_sha256 == cert.live_file_hash || b.ast_sha256 == cert.live_file_ast_hash
+        } else {
+            crate::skill_graph::symbols_match(&b.symbol_id, &fn_span.name)
+                && b.ast_sha256 == live_ast_hash
+        }
+    });
+    if certified_in_test_graph {
+        return true;
+    }
+
+    let latest_snap = cert
+        .snapshots
+        .iter()
+        .rev()
+        .find(|s| crate::skill_graph::symbols_match(&s.symbol_id, &fn_span.name));
+    if let Some(snap) = latest_snap
+        && matches!(
+            snap.verification_state.as_str(),
+            "TITANIUM_VERIFIED" | "SILVER_VERIFIED"
+        )
+        && snap.ast_sha256.as_deref() == Some(live_ast_hash)
+    {
+        return true;
+    }
+
+    for key in [
+        format!("{}::{}", norm_rel, short_fn),
+        format!("{}::{}", norm_rel, fn_span.name),
+        format!("{}::{}", norm_rel, fn_span.function_id),
+        format!("{}::FUNC:{}", norm_rel, short_fn),
+        fn_span.function_id.clone(),
+        format!("FUNC:{}", short_fn),
+    ] {
+        if let Some(val) = cert.session_state.verified_targets.get(&key)
+            && let Some((grade, hash)) = val.split_once(':')
+            && matches!(grade, "TITANIUM" | "SILVER")
+            && hash == live_ast_hash
+        {
+            return true;
+        }
+    }
+
+    for file_key in [norm_rel.as_str(), file_target_id.as_str()] {
+        if let Some(val) = cert.session_state.verified_targets.get(file_key)
+            && let Some((grade, hash)) = val.split_once(':')
+            && matches!(grade, "TITANIUM" | "SILVER")
+            && (hash == cert.live_file_hash || hash == cert.live_file_ast_hash)
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 pub fn scan_repository_changes_with_options(
     repo_path: &Path,
     base: &str,
@@ -3082,30 +3591,61 @@ pub fn scan_repository_changes_with_options(
     fan_out: bool,
 ) -> Value {
     let mut changed_files: Vec<String> = Vec::new();
-    if is_safe_git_ref(base) && is_safe_git_ref(head) {
-        let diff_out = Command::new("git")
-            .args(["diff", "--name-only", &format!("{}...{}", base, head), "--"])
+    let has_git = repo_path.join(".git").exists()
+        || Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
             .current_dir(repo_path)
-            .output();
+            .output()
+            .is_ok_and(|o| o.status.success());
 
-        if let Ok(out) = diff_out
-            && out.status.success()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                push_valid_changed_source_file(repo_path, line, &mut changed_files);
-            }
+    if has_git && is_safe_git_ref(base) && is_safe_git_ref(head) {
+        let mut base_candidates: Vec<&str> = vec![base];
+        if base == "main" {
+            base_candidates.extend(["master", "HEAD~1"]);
+        } else if base == "master" {
+            base_candidates.push("HEAD~1");
         }
+        let head_exists = git_ref_exists(repo_path, head);
+        let eff_base = if head_exists {
+            base_candidates
+                .into_iter()
+                .find(|cand| git_ref_exists(repo_path, cand))
+        } else {
+            None
+        };
 
-        if changed_files.is_empty() {
-            let wt_out = Command::new("git")
-                .args(["diff", "--name-only", "HEAD", "--"])
+        if let Some(resolved_base) = eff_base {
+            let diff_out = Command::new("git")
+                .args([
+                    "diff",
+                    "--name-only",
+                    &format!("{}...{}", resolved_base, head),
+                    "--",
+                ])
                 .current_dir(repo_path)
                 .output();
-            if let Ok(out) = wt_out
+
+            if let Ok(out) = diff_out
                 && out.status.success()
             {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
                     push_valid_changed_source_file(repo_path, line, &mut changed_files);
+                }
+            }
+        }
+
+        if changed_files.is_empty() {
+            if git_ref_exists(repo_path, "HEAD") {
+                let wt_out = Command::new("git")
+                    .args(["diff", "--name-only", "HEAD", "--"])
+                    .current_dir(repo_path)
+                    .output();
+                if let Ok(out) = wt_out
+                    && out.status.success()
+                {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        push_valid_changed_source_file(repo_path, line, &mut changed_files);
+                    }
                 }
             }
             let untracked_out = Command::new("git")
@@ -3167,14 +3707,21 @@ pub fn scan_repository_changes_with_options(
     changed_files.sort();
     changed_files.dedup();
 
+    let (_cfg, toml_warn) = crate::config::ProvenConfig::load_with_warning(repo_path);
     let config_audit = audit_changed_files_env_keys(repo_path, &changed_files);
     let mut warnings: Vec<String> = Vec::new();
+    if let Some(w) = toml_warn {
+        warnings.push(format!("INVALID_PROVEN_TOML: {}", w));
+    }
     if !config_audit.missing_env_example_keys.is_empty() {
         warnings.push(format!(
             "Config audit: environment variable key(s) [{}] referenced in source files are missing from .env.example / .env.sample / .env.template.",
             config_audit.missing_env_example_keys.join(", ")
         ));
     }
+
+    let test_graph_store = crate::test_graph::load_test_graph_store(repo_path);
+    let session_state = crate::config::SessionState::load(repo_path);
 
     let mut changed_nodes = Vec::new();
     let mut missing_coverage = Vec::new();
@@ -3190,13 +3737,36 @@ pub fn scan_repository_changes_with_options(
         let Some(lang) = detect_language_for_ext(ext) else {
             continue;
         };
+        let live_file_hash =
+            crate::config::sha256_hex(crate::config::normalize_line_endings(&content).as_bytes());
+        let live_file_ast_hash = crate::config::normalized_ast_sha256(&content, lang);
+        let snapshots = crate::spec_manager::load_snapshots_for_source(repo_path, rel_file);
         let summary = parse_source_content(&content, rel_file, lang);
         for fn_span in summary.functions {
             let short_fn = fn_span.name.split('.').next_back().unwrap_or(&fn_span.name);
             if short_fn.starts_with("test_") {
                 continue;
             }
-            if seen_targets.insert(fn_span.function_id.clone()) {
+            let dedup_key = format!("{}::{}", rel_file, fn_span.function_id);
+            if seen_targets.insert(dedup_key) {
+                changed_nodes.push(json!({
+                    "id": fn_span.function_id,
+                    "label": fn_span.name,
+                    "type": "Function",
+                    "file": rel_file,
+                }));
+                let live_ast_hash = crate::config::normalized_ast_sha256(&fn_span.source, lang);
+                let cert_ctx = CertLookup {
+                    rel_file,
+                    live_file_hash: &live_file_hash,
+                    live_file_ast_hash: &live_file_ast_hash,
+                    test_graph_store: &test_graph_store,
+                    snapshots: &snapshots,
+                    session_state: &session_state,
+                };
+                if is_function_already_certified(&fn_span, &live_ast_hash, &cert_ctx) {
+                    continue;
+                }
                 let reg_tests = crate::test_graph::get_registered_test_files(
                     repo_path,
                     rel_file,
@@ -3206,12 +3776,6 @@ pub fn scan_repository_changes_with_options(
                     .first()
                     .cloned()
                     .unwrap_or_else(|| suggest_test_file(rel_file));
-                changed_nodes.push(json!({
-                    "id": fn_span.function_id,
-                    "label": fn_span.name,
-                    "type": "Function",
-                    "file": rel_file,
-                }));
                 missing_coverage.push(json!({
                     "target_id": fn_span.function_id,
                     "file": rel_file,
@@ -3250,4 +3814,133 @@ pub fn scan_repository_changes_with_options(
         out["fan_out_tasks"] = json!(fan_out_tasks);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_sanitize_abs_nonexistent_and_noisy_dirs_and_pass2_match() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+        let abs_new = repo.join("src").join("nested").join("new_mod.py");
+        let rel = sanitize_repo_relative_path(repo, &abs_new.to_string_lossy())
+            .expect("abs non-existent inside repo must normalize");
+        assert_eq!(rel, "src/nested/new_mod.py");
+
+        let outside = repo.parent().expect("parent").join("outside.py");
+        assert!(sanitize_repo_relative_path(repo, &outside.to_string_lossy()).is_none());
+
+        assert!(is_noisy_dir("env", "env"));
+        assert!(is_noisy_dir("build", "build"));
+        assert!(is_noisy_dir("node_modules", "src/node_modules"));
+        assert!(is_noisy_dir("target", "rust/target"));
+        assert!(!is_noisy_dir("env", "src/env"));
+        assert!(!is_noisy_dir("build", "internal/build"));
+        assert!(!is_noisy_dir("src/env/loader.py", "src/env/loader.py"));
+
+        let fns = vec![FunctionSpan {
+            function_id: "FUNC:ClassB.process".to_string(),
+            name: "ClassB.process".to_string(),
+            start: 1,
+            end: 3,
+            signature: "def process(self)".to_string(),
+            docstring: String::new(),
+            source: "def process(self):\n    return 1".to_string(),
+            language: "python".to_string(),
+            calls: Vec::new(),
+            uses: Vec::new(),
+        }];
+        assert!(find_matching_function(&fns, "FUNC:ClassB.process").is_some());
+        assert!(
+            find_matching_function(&fns, "FUNC:ClassA.process").is_none(),
+            "ClassA.process must never match ClassB.process in Pass 2"
+        );
+        assert!(find_matching_function(&fns, "FUNC:process").is_some());
+    }
+
+    #[test]
+    fn test_file_imports_ast_index_invalidation_and_scan_filtering() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::write(
+            repo.join("src/helper.py"),
+            "def calc(x: int) -> int:\n    return x + 1\n",
+        )
+        .expect("write helper");
+        fs::write(
+            repo.join("src/app.py"),
+            "from src.helper import calc\n\ndef run(x: int) -> int:\n    return calc(x)\n",
+        )
+        .expect("write app");
+
+        let graph = build_repo_graph_parallel(repo);
+        assert!(
+            graph.edges.iter().any(|e| {
+                e.src == "FILE:src/app.py"
+                    && e.dst == "FILE:src/helper.py"
+                    && e.relation == "imports"
+            }),
+            "File->File imports edge missing: {:?}",
+            graph.edges
+        );
+
+        let resolved1 = resolve_source_file(repo, "FUNC:calc", None).expect("resolve 1");
+        assert_eq!(resolved1, "src/helper.py");
+        let idx_raw = fs::read_to_string(repo.join(".proven/ast_index.json")).expect("read idx");
+        let idx_val: Value = serde_json::from_str(&idx_raw).expect("parse idx");
+        assert_eq!(idx_val["schema_version"], "1.1");
+        assert!(idx_val["files"]["src/helper.py"]["len"].as_u64().is_some());
+
+        // Move calc to a different file and verify stale ast_index entry is invalidated
+        fs::write(
+            repo.join("src/helper.py"),
+            "def other(x: int) -> int:\n    return x\n",
+        )
+        .expect("rewrite helper");
+        fs::write(
+            repo.join("src/helper2.py"),
+            "def calc(x: int) -> int:\n    return x + 2\n",
+        )
+        .expect("write helper2");
+        let resolved2 = resolve_source_file(repo, "FUNC:calc", None).expect("resolve 2");
+        assert_eq!(resolved2, "src/helper2.py");
+
+        // Verify scan with invalid proven.toml and without main branch
+        fs::write(repo.join("proven.toml"), "[gate\nbroken = ").expect("bad toml");
+        let mut st = crate::config::SessionState::default();
+        let calc_hash = crate::config::normalized_ast_sha256(
+            "def calc(x: int) -> int:\n    return x + 2",
+            "python",
+        );
+        st.verified_targets.insert(
+            "src/helper2.py::calc".to_string(),
+            format!("TITANIUM:{}", calc_hash),
+        );
+        st.save(repo).expect("save state");
+
+        let scan = scan_repository_changes_with_options(repo, "main", "HEAD", true);
+        assert_eq!(scan["status"], "success");
+        assert!(
+            scan["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("INVALID_PROVEN_TOML"))
+        );
+        let missing_ids: Vec<&str> = scan["missing_coverage"]
+            .as_array()
+            .expect("missing")
+            .iter()
+            .filter_map(|m| m["target_id"].as_str())
+            .collect();
+        assert!(!missing_ids.contains(&"FUNC:calc"), "certified fn must be excluded: {:?}", missing_ids);
+        assert!(missing_ids.contains(&"FUNC:run"), "{:?}", missing_ids);
+    }
 }

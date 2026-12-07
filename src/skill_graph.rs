@@ -3,8 +3,8 @@ use crate::ast_graph::{
     read_bounded_source_file, sanitize_repo_relative_path,
 };
 use crate::config::{
-    ProvenConfig, SessionState, estimate_tokens, glob_matches, normalize_rel_path,
-    now_utc_iso8601,
+    FileLockGuard, ProvenConfig, SessionState, atomic_write_locked, estimate_tokens, glob_matches,
+    normalize_rel_path, now_utc_iso8601, proven_specs_dir, read_specs_roots,
 };
 use crate::models::{
     FileSkillInspection, FunctionSkillMap, FunctionSpan, GraphEdge, GraphNode, RepoGraph,
@@ -16,7 +16,6 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -369,39 +368,27 @@ fn parse_skill_file(abs_path: &Path, display_path: String, kind: &str) -> Option
 
 pub fn skill_graph_store_path(repo_path: &Path) -> PathBuf {
     let cfg = ProvenConfig::load(repo_path);
-    let specs_rel = normalize_rel_path(&cfg.project.specs_dir);
-    let base = if specs_rel.is_empty() {
-        "docs/specs".to_string()
-    } else {
-        specs_rel.trim_end_matches('/').to_string()
-    };
-    repo_path.join(base).join("skill_graph.json")
+    proven_specs_dir(repo_path, &cfg).join("skill_graph.json")
 }
 
 pub fn load_skill_graph_store(repo_path: &Path) -> SkillGraphStore {
-    let p = skill_graph_store_path(repo_path);
-    let Ok(raw) = fs::read_to_string(&p) else {
-        return SkillGraphStore::default();
-    };
-    serde_json::from_str::<SkillGraphStore>(&raw).unwrap_or_default()
+    let cfg = ProvenConfig::load(repo_path);
+    for root in read_specs_roots(repo_path, &cfg) {
+        let p = root.join("skill_graph.json");
+        if let Ok(raw) = fs::read_to_string(&p)
+            && let Ok(parsed) = serde_json::from_str::<SkillGraphStore>(&raw)
+        {
+            return parsed;
+        }
+    }
+    SkillGraphStore::default()
 }
 
 pub fn save_skill_graph_store(repo_path: &Path, store: &SkillGraphStore) -> Result<(), String> {
     let p = skill_graph_store_path(repo_path);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create specs directory for skill_graph.json: {}", e))?;
-    }
-    static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let body = serde_json::to_string_pretty(store)
         .map_err(|e| format!("Failed to serialize skill_graph.json: {}", e))?;
-    let tmp_p = p.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
-    if fs::write(&tmp_p, &body).is_ok() && fs::rename(&tmp_p, &p).is_ok() {
-        return Ok(());
-    }
-    let _ = fs::remove_file(&tmp_p);
-    fs::write(&p, body).map_err(|e| format!("Failed to write skill_graph.json: {}", e))
+    atomic_write_locked(repo_path, ".skill_graph.lock", &p, &body)
 }
 
 fn collect_repo_skill_files(repo_path: &Path) -> Vec<(PathBuf, String, &'static str)> {
@@ -870,6 +857,7 @@ pub fn add_skill_to_graph_with_roots(
         resolved_skill.info.source_path.clone()
     };
 
+    let _lock = FileLockGuard::acquire(repo_path, ".skill_graph.lock");
     let mut store = load_skill_graph_store(repo_path);
     if let Some(existing) = store
         .registered_skills
@@ -949,6 +937,7 @@ pub fn remove_skill_from_graph(repo_path: &Path, skill_id: &str) -> serde_json::
         .strip_prefix("SKILL:")
         .unwrap_or(skill_id.trim())
         .to_lowercase();
+    let _lock = FileLockGuard::acquire(repo_path, ".skill_graph.lock");
     let mut store = load_skill_graph_store(repo_path);
     let reg_before = store.registered_skills.len();
     store.registered_skills.retain(|r| r.skill_id != norm_id);
@@ -1026,6 +1015,7 @@ pub fn bind_skill_with_symbol(
     }
 
     let rsn = reason.unwrap_or("Explicit agent/developer binding");
+    let _lock = FileLockGuard::acquire(repo_path, ".skill_graph.lock");
     let mut store = load_skill_graph_store(repo_path);
     if let Some(existing) = store.bindings.iter_mut().find(|b| {
         b.skill_id == norm_skill && b.target_file == norm_pat && b.target_symbol == norm_sym
@@ -1104,6 +1094,7 @@ pub fn record_learned_skill_binding(
         return Ok(());
     }
 
+    let _lock = FileLockGuard::acquire(repo_path, ".skill_graph.lock");
     let mut store = load_skill_graph_store(repo_path);
     if let Some(existing) = store.bindings.iter_mut().find(|b| {
         b.skill_id == norm_skill && b.target_file == norm_file && b.target_symbol == norm_sym
@@ -1140,6 +1131,7 @@ pub fn unbind_skill_with_symbol(
         .to_lowercase();
     let (norm_pat, norm_sym) = split_target_and_symbol(target_pattern, target_symbol);
 
+    let _lock = FileLockGuard::acquire(repo_path, ".skill_graph.lock");
     let mut store = load_skill_graph_store(repo_path);
     let before = store.bindings.len();
     store.bindings.retain(|b| {

@@ -565,6 +565,8 @@ pub struct TestProofBinding {
     pub verified_at_utc: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage_note: Option<String>,
+    #[serde(default)]
+    pub run_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -587,4 +589,21 @@ pub struct DoctorReport {
     pub fixed_count: usize,
     #[serde(default)]
     pub issues: Vec<DoctorIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditEvent {
+    pub timestamp_utc: String,
+    pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
 }

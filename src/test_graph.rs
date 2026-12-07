@@ -1,8 +1,12 @@
 use crate::ast_graph::{
-    detect_language_for_ext, find_matching_function, module_path_from_rel, parse_source_content,
-    read_bounded_source_file,
+    detect_language_for_ext, find_matching_function, is_brace_language_source, mask_brace_line,
+    mask_python_line, module_path_from_rel, parse_source_content, read_bounded_source_file,
 };
-use crate::config::{ProvenConfig, normalize_rel_path, now_utc_iso8601, sha256_hex};
+use crate::config::{
+    FileLockGuard, ProvenConfig, atomic_write_locked, current_agent_role, normalize_line_endings,
+    normalize_rel_path, normalized_ast_sha256, now_utc_iso8601, proven_specs_dir,
+    read_specs_roots, sha256_hex,
+};
 use crate::memory_cls::GraphMemoryManager;
 use crate::models::{
     AxiomEntry, DoctorIssue, GraphEdge, GraphNode, LessonEntry, MetaAxiomEntry, RepoGraph,
@@ -15,7 +19,6 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TestGraphStore {
@@ -38,42 +41,30 @@ impl Default for TestGraphStore {
 
 pub fn test_graph_store_path(repo_path: &Path) -> PathBuf {
     let cfg = ProvenConfig::load(repo_path);
-    let specs_rel = normalize_rel_path(&cfg.project.specs_dir);
-    let base = if specs_rel.is_empty() {
-        "docs/specs".to_string()
-    } else {
-        specs_rel.trim_end_matches('/').to_string()
-    };
-    repo_path.join(base).join("test_graph.json")
+    proven_specs_dir(repo_path, &cfg).join("test_graph.json")
 }
 
 pub fn load_test_graph_store(repo_path: &Path) -> TestGraphStore {
-    let p = test_graph_store_path(repo_path);
-    let Ok(raw) = fs::read_to_string(&p) else {
-        return TestGraphStore::default();
-    };
-    serde_json::from_str::<TestGraphStore>(&raw).unwrap_or_default()
+    let cfg = ProvenConfig::load(repo_path);
+    for root in read_specs_roots(repo_path, &cfg) {
+        let p = root.join("test_graph.json");
+        if let Ok(raw) = fs::read_to_string(&p)
+            && let Ok(parsed) = serde_json::from_str::<TestGraphStore>(&raw)
+        {
+            return parsed;
+        }
+    }
+    TestGraphStore::default()
 }
 
 pub fn save_test_graph_store(repo_path: &Path, store: &TestGraphStore) -> Result<(), String> {
     let p = test_graph_store_path(repo_path);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create specs directory for test_graph.json: {}", e))?;
-    }
-    static TEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let body = serde_json::to_string_pretty(store)
         .map_err(|e| format!("Failed to serialize test_graph.json: {}", e))?;
-    let tmp_p = p.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
-    if fs::write(&tmp_p, &body).is_ok() && fs::rename(&tmp_p, &p).is_ok() {
-        return Ok(());
-    }
-    let _ = fs::remove_file(&tmp_p);
-    fs::write(&p, body).map_err(|e| format!("Failed to write test_graph.json: {}", e))
+    atomic_write_locked(repo_path, ".test_graph.lock", &p, &body)
 }
 
-fn body_contains_assertions(fn_source: &str) -> bool {
+pub(crate) fn body_contains_assertions(fn_source: &str) -> bool {
     let lower = fn_source.to_ascii_lowercase();
     [
         "assert",
@@ -121,14 +112,15 @@ pub fn extract_verified_test_functions(
     test_content: &str,
     rel_test_file: &str,
 ) -> Vec<VerifiedTestFn> {
+    let norm_content = normalize_line_endings(test_content);
     let norm_rel = normalize_rel_path(rel_test_file);
     let ext = Path::new(&norm_rel)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("py");
     let lang = detect_language_for_ext(ext).unwrap_or("python");
-    let parsed = parse_source_content(test_content, &norm_rel, lang);
-    let lines: Vec<&str> = test_content.lines().collect();
+    let parsed = parse_source_content(&norm_content, &norm_rel, lang);
+    let lines: Vec<&str> = norm_content.lines().collect();
 
     let mut out = Vec::new();
     let mut seen_names = HashSet::new();
@@ -191,6 +183,116 @@ pub fn extract_verified_test_functions(
     }
 
     out
+}
+
+fn symbol_needles_for_attribution(symbol_id: &str) -> Vec<String> {
+    let trimmed = symbol_id.trim();
+    if trimmed.is_empty() || trimmed.starts_with("FILE:") {
+        return Vec::new();
+    }
+    let after_file = trimmed.rsplit("::").next().unwrap_or(trimmed);
+    let clean = after_file
+        .strip_prefix("FUNC:")
+        .or_else(|| after_file.strip_prefix("CLASS:"))
+        .unwrap_or(after_file)
+        .trim();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let mut needles = Vec::new();
+    let short = clean.split('.').next_back().unwrap_or(clean);
+    if !short.is_empty() {
+        needles.push(short.to_string());
+    }
+    if clean != short {
+        needles.push(clean.to_string());
+    }
+    if short.starts_with("__")
+        && short.ends_with("__")
+        && let Some((cls_prefix, _)) = clean.rsplit_once('.')
+    {
+        let cls_short = cls_prefix.split('.').next_back().unwrap_or(cls_prefix);
+        if !cls_short.is_empty() && !needles.iter().any(|n| n == cls_short) {
+            needles.push(cls_short.to_string());
+        }
+    }
+    needles
+}
+
+fn body_mentions_any_needle(body: &str, is_brace: bool, needles: &[String]) -> bool {
+    if needles.is_empty() {
+        return false;
+    }
+    let mut in_bc = false;
+    let masked_lines: Vec<String> = body
+        .lines()
+        .map(|l| {
+            if is_brace {
+                mask_brace_line(l, &mut in_bc)
+            } else {
+                mask_python_line(l)
+            }
+        })
+        .collect();
+    let masked = masked_lines.join("\n");
+    for needle in needles {
+        let escaped = regex::escape(needle);
+        if let Ok(re) = Regex::new(&format!(r"\b{}\b", escaped))
+            && re.is_match(&masked)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts verified test functions scoped to `target_symbol` (for `FUNC:...` targets),
+/// falling back to all test functions in `test_content` when zero functions directly call/mention it.
+pub fn extract_verified_test_functions_for_symbol(
+    test_content: &str,
+    rel_test_file: &str,
+    target_symbol: Option<&str>,
+) -> Vec<VerifiedTestFn> {
+    let all_fns = extract_verified_test_functions(test_content, rel_test_file);
+    let Some(sym) = target_symbol.map(str::trim).filter(|s| !s.is_empty()) else {
+        return all_fns;
+    };
+    if sym.starts_with("FILE:") {
+        return all_fns;
+    }
+    let needles = symbol_needles_for_attribution(sym);
+    if needles.is_empty() {
+        return all_fns;
+    }
+
+    let norm_content = normalize_line_endings(test_content);
+    let lines: Vec<&str> = norm_content.lines().collect();
+    let is_brace = is_brace_language_source(&norm_content);
+
+    let matched: Vec<VerifiedTestFn> = all_fns
+        .iter()
+        .filter(|vf| {
+            let s_idx = vf.line_start.saturating_sub(1);
+            let e_idx = vf.line_end.min(lines.len());
+            if s_idx >= e_idx {
+                return false;
+            }
+            let body_start = if !vf.name.starts_with("case:") && s_idx + 1 < e_idx {
+                s_idx + 1
+            } else {
+                s_idx
+            };
+            let body = lines[body_start..e_idx].join("\n");
+            body_mentions_any_needle(&body, is_brace, &needles)
+        })
+        .cloned()
+        .collect();
+
+    if matched.is_empty() {
+        all_fns
+    } else {
+        matched
+    }
 }
 
 pub(crate) fn parse_symbol_ref(raw: &str, default_file: Option<&str>) -> Option<(String, String)> {
@@ -259,11 +361,22 @@ pub fn record_verified_test_binding(
     };
     let canonical_target_id = format!("{}::{}", norm_src, symbol_id);
 
-    let verified_fns = extract_verified_test_functions(test_content, &norm_test);
-    let ast_sha256 = sha256_hex(fn_source.as_bytes());
-    let test_file_sha256 = sha256_hex(test_content.as_bytes());
+    let norm_test_content = normalize_line_endings(test_content);
+    let verified_fns = if !is_file_target && !sym_clean.is_empty() {
+        extract_verified_test_functions_for_symbol(&norm_test_content, &norm_test, Some(&symbol_id))
+    } else {
+        extract_verified_test_functions(&norm_test_content, &norm_test)
+    };
+    let ext = Path::new(&norm_src)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("py");
+    let lang = detect_language_for_ext(ext).unwrap_or("python");
+    let ast_sha256 = normalized_ast_sha256(fn_source, lang);
+    let test_file_sha256 = sha256_hex(norm_test_content.as_bytes());
     let now = now_utc_iso8601();
 
+    let _lock = FileLockGuard::acquire(repo_path, ".test_graph.lock");
     let mut store = load_test_graph_store(repo_path);
     store.archived.retain(|a| {
         !(normalize_rel_path(&a.source_file) == norm_src
@@ -276,6 +389,11 @@ pub fn record_verified_test_binding(
             && normalize_rel_path(&b.test_file) == norm_test
             && (b.symbol_id == symbol_id || symbols_match(&b.symbol_id, &symbol_id))
     }) {
+        let next_run_count = if existing.ast_sha256 == ast_sha256 {
+            existing.run_count.max(1) + 1
+        } else {
+            1
+        };
         existing.target_id = canonical_target_id;
         existing.symbol_id = symbol_id;
         existing.verified_test_functions = verified_fns;
@@ -286,6 +404,7 @@ pub fn record_verified_test_binding(
         existing.ast_sha256 = ast_sha256;
         existing.test_file_sha256 = test_file_sha256;
         existing.verified_at_utc = now;
+        existing.run_count = next_run_count;
     } else {
         store.bindings.push(TestProofBinding {
             target_id: canonical_target_id,
@@ -301,6 +420,7 @@ pub fn record_verified_test_binding(
             test_file_sha256,
             verified_at_utc: now,
             lineage_note: None,
+            run_count: 1,
         });
     }
 
@@ -352,16 +472,19 @@ pub fn is_registered_test_file(repo_path: &Path, rel_file: &str) -> bool {
         .any(|b| normalize_rel_path(&b.test_file) == norm)
 }
 
-pub fn is_target_breaking_approved(
-    approved: &[String],
+fn is_target_breaking_approved_iter<'a, I>(
+    approved: I,
     source_file: &str,
     symbol_id: &str,
     target_id: &str,
-) -> bool {
+) -> bool
+where
+    I: IntoIterator<Item = &'a String>,
+{
     let norm_src = normalize_rel_path(source_file);
     let clean_sym = symbol_id.strip_prefix("FUNC:").unwrap_or(symbol_id);
     let short_sym = clean_sym.split('.').next_back().unwrap_or(clean_sym);
-    approved.iter().any(|entry| {
+    approved.into_iter().any(|entry| {
         let e = entry.trim();
         e == target_id
             || e == symbol_id
@@ -370,6 +493,54 @@ pub fn is_target_breaking_approved(
             || e == format!("{}::{}", norm_src, clean_sym)
             || e == format!("{}::{}", norm_src, short_sym)
     })
+}
+
+pub fn is_target_breaking_approved(
+    approved: &[String],
+    source_file: &str,
+    symbol_id: &str,
+    target_id: &str,
+) -> bool {
+    is_target_breaking_approved_iter(approved.iter(), source_file, symbol_id, target_id)
+}
+
+pub fn is_target_breaking_approved_in_repo<'a, I>(
+    repo_path: &Path,
+    approved: I,
+    source_file: &str,
+    symbol_id: &str,
+    target_id: &str,
+) -> bool
+where
+    I: IntoIterator<Item = &'a String>,
+{
+    is_target_breaking_approved_iter(approved, source_file, symbol_id, target_id)
+        || crate::spec_manager::is_symbol_breaking_draft_on_disk(repo_path, source_file, symbol_id)
+}
+
+fn fn_matches_binding_symbol(fn_name: &str, body_opt: Option<&str>, symbol_id: &str) -> bool {
+    let needles = symbol_needles_for_attribution(symbol_id);
+    if needles.is_empty() {
+        return false;
+    }
+    let fn_lower = fn_name.to_ascii_lowercase();
+    for needle in &needles {
+        let short_lower = needle
+            .split('.')
+            .next_back()
+            .unwrap_or(needle)
+            .to_ascii_lowercase();
+        if !short_lower.is_empty() && fn_lower.contains(&short_lower) {
+            return true;
+        }
+    }
+    if let Some(body) = body_opt {
+        let is_brace = is_brace_language_source(body);
+        if body_mentions_any_needle(body, is_brace, &needles) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Checks whether a proposed edit to a registered test file drops or hollows out previously certified `test_*` functions.
@@ -393,12 +564,47 @@ pub fn audit_test_file_regression(
         return Vec::new();
     }
 
+    let approved_bindings: Vec<&TestProofBinding> = matching
+        .iter()
+        .copied()
+        .filter(|b| {
+            is_target_breaking_approved_in_repo(
+                repo_path,
+                breaking_approved_targets,
+                &b.source_file,
+                &b.symbol_id,
+                &b.target_id,
+            )
+        })
+        .collect();
+
+    let old_bodies_by_name: HashMap<String, String> =
+        if let Some(old_raw) = read_bounded_source_file(&repo_path.join(&norm_test)) {
+            let norm_old = normalize_line_endings(&old_raw);
+            let old_lines: Vec<&str> = norm_old.lines().collect();
+            extract_verified_test_functions(&norm_old, &norm_test)
+                .into_iter()
+                .filter_map(|vf| {
+                    let s_idx = vf.line_start.saturating_sub(1);
+                    let e_idx = vf.line_end.min(old_lines.len());
+                    if s_idx < e_idx {
+                        Some((vf.name, old_lines[s_idx..e_idx].join("\n")))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
     let proposed_fns = extract_verified_test_functions(proposed_content, &norm_test);
     let mut issues = Vec::new();
     let mut seen_keys = HashSet::new();
 
     for b in matching {
-        if is_target_breaking_approved(
+        if is_target_breaking_approved_in_repo(
+            repo_path,
             breaking_approved_targets,
             &b.source_file,
             &b.symbol_id,
@@ -420,6 +626,23 @@ pub fn audit_test_file_regression(
                 _ => None,
             };
             if let Some(msg) = problem {
+                let old_body_opt = old_bodies_by_name.get(&vf.name).map(String::as_str);
+                let owned_or_matched_by_approved = approved_bindings.iter().any(|ab| {
+                    let ab_owns = ab.verified_test_functions.iter().any(|avf| avf.name == vf.name);
+                    let ab_sym_match =
+                        fn_matches_binding_symbol(&vf.name, old_body_opt, &ab.symbol_id);
+                    ab_owns || ab_sym_match
+                });
+                let matches_b_sym =
+                    fn_matches_binding_symbol(&vf.name, old_body_opt, &b.symbol_id);
+                let matches_any_approved_sym = approved_bindings
+                    .iter()
+                    .any(|ab| fn_matches_binding_symbol(&vf.name, old_body_opt, &ab.symbol_id));
+                let exclusively_matches_b = matches_b_sym && !matches_any_approved_sym;
+                if owned_or_matched_by_approved && !exclusively_matches_b {
+                    continue;
+                }
+
                 let key = format!("{}::{}", b.target_id, vf.name);
                 if seen_keys.insert(key) {
                     issues.push(DoctorIssue {
@@ -453,7 +676,8 @@ pub fn audit_all_registered_tests_on_disk(
     let mut issues = Vec::new();
     let mut seen_files_or_missing = HashSet::new();
     for tb in &store.bindings {
-        if is_target_breaking_approved(
+        if is_target_breaking_approved_in_repo(
+            repo_path,
             breaking_approved_targets,
             &tb.source_file,
             &tb.symbol_id,
@@ -548,6 +772,30 @@ pub fn unbind_test_json(
     test_file: &str,
     source_file: Option<&str>,
 ) -> serde_json::Value {
+    if let Some(role) = current_agent_role()
+        && matches!(role.as_str(), "coder" | "worker")
+    {
+        let msg = format!(
+            "PROVEN ROLE FIREWALL (`{}`): Coder/Worker may not unbind regression tests (`{}`).",
+            role, target
+        );
+        crate::audit::record_audit_event(
+            repo_path,
+            "ROLE_FIREWALL_VIOLATION",
+            source_file,
+            Some(target),
+            &msg,
+            Some(json!({ "action": "unbind_test", "role": role, "test_file": test_file })),
+        );
+        return json!({
+            "status": "error",
+            "code": "ROLE_FIREWALL_VIOLATION",
+            "role": role,
+            "message": msg,
+        });
+    }
+
+    let _lock = FileLockGuard::acquire(repo_path, ".test_graph.lock");
     let mut store = load_test_graph_store(repo_path);
     let norm_test = normalize_rel_path(test_file);
     let norm_src_opt = source_file.map(normalize_rel_path).filter(|s| !s.is_empty());
@@ -980,5 +1228,108 @@ pub fn inject_memory_nodes_into_graph(repo_path: &Path, graph: &mut RepoGraph) {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_symbol_scoped_extraction_and_crlf_normalization() {
+        let lf = "def test_alpha():\n    assert alpha(1) == 2\n\ndef test_beta():\n    assert beta(1) == 3\n";
+        let crlf = lf.replace('\n', "\r\n");
+
+        let alpha_fns = extract_verified_test_functions_for_symbol(lf, "tests/test_shared.py", Some("FUNC:alpha"));
+        assert_eq!(alpha_fns.len(), 1);
+        assert_eq!(alpha_fns[0].name, "test_alpha");
+
+        let alpha_crlf = extract_verified_test_functions_for_symbol(&crlf, "tests/test_shared.py", Some("FUNC:alpha"));
+        assert_eq!(alpha_fns[0].test_fn_sha256, alpha_crlf[0].test_fn_sha256);
+
+        // Fallback to all test functions when zero test functions directly mention the symbol (e.g. HTTP route)
+        let http_test = "def test_post():\n    assert client.post('/items').status_code == 201\n\ndef test_get():\n    assert client.get('/items').status_code == 200\n";
+        let fallback = extract_verified_test_functions_for_symbol(http_test, "tests/test_api.py", Some("FUNC:create_item"));
+        assert_eq!(fallback.len(), 2);
+    }
+
+    #[test]
+    fn test_shared_file_regression_allows_breaking_draft_sibling() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path();
+
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+        fs::write(
+            repo.join("src/app.py"),
+            "def alpha(x):\n    return x + 1\n\ndef beta(x):\n    return x + 2\n",
+        )
+        .expect("write src");
+        let test_src = "from src.app import alpha, beta\n\ndef test_alpha():\n    assert alpha(1) == 2\n\ndef test_beta():\n    assert beta(1) == 3\n";
+        fs::write(repo.join("tests/test_shared.py"), test_src).expect("write test");
+
+        record_verified_test_binding(
+            repo,
+            "src/app.py::FUNC:alpha",
+            "src/app.py",
+            "alpha",
+            "tests/test_shared.py",
+            "def alpha(x):\n    return x + 1",
+            test_src,
+            "TITANIUM",
+            2,
+            2,
+            1.0,
+        )
+        .expect("bind alpha");
+        record_verified_test_binding(
+            repo,
+            "src/app.py::FUNC:beta",
+            "src/app.py",
+            "beta",
+            "tests/test_shared.py",
+            "def beta(x):\n    return x + 2",
+            test_src,
+            "TITANIUM",
+            2,
+            2,
+            1.0,
+        )
+        .expect("bind beta");
+
+        // Record BREAKING_DRAFT for alpha on disk
+        let contract = crate::models::FunctionSpecContract {
+            symbol: "alpha".to_string(),
+            signature: "def alpha(x, y=0)".to_string(),
+            intent: "Updated alpha".to_string(),
+            inputs: vec!["x: int".to_string()],
+            returns: "int".to_string(),
+            raises: String::new(),
+            guards: Vec::new(),
+            constants: Vec::new(),
+            side_effects_and_invariants: "pure".to_string(),
+            canonical_cases: vec!["alpha(1, 0) == 1".to_string()],
+            is_legacy_unverified: false,
+        };
+        crate::spec_manager::record_spec_snapshot(
+            repo,
+            "src/app.py",
+            &contract,
+            None,
+            "BREAKING_DRAFT",
+            "Intentional breaking change",
+        )
+        .expect("record breaking draft");
+
+        // Modifying/removing test_alpha while keeping test_beta must succeed
+        let updated_ok = "from src.app import alpha, beta\n\ndef test_beta():\n    assert beta(1) == 3\n";
+        let issues_ok = audit_test_file_regression(repo, "tests/test_shared.py", updated_ok, &[]);
+        assert!(issues_ok.is_empty(), "Expected no issues, got {:?}", issues_ok);
+
+        // Removing test_beta (non-approved) must still be blocked
+        let updated_bad = "from src.app import alpha\n\ndef test_alpha():\n    assert alpha(1) == 2\n";
+        let issues_bad = audit_test_file_regression(repo, "tests/test_shared.py", updated_bad, &[]);
+        assert_eq!(issues_bad.len(), 1);
+        assert_eq!(issues_bad[0].code, "REGRESSION_TEST_DROPPED");
     }
 }

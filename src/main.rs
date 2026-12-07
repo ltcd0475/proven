@@ -4,11 +4,18 @@ use proven::ast_graph::{
     extract_scoped_context_with_options, scan_repository_changes,
     scan_repository_changes_with_options,
 };
+use proven::audit::{
+    build_audit_report_summary, format_audit_report_markdown, read_audit_events,
+};
 use proven::benchmark::BenchmarkEngine;
 use proven::blueprint::generate_blueprint;
 use proven::code_guard::check_code_files;
-use proven::config::{ProvenConfig, SessionState, ensure_proven_gitignore};
-use proven::doctor::{archive_symbol_across_graphs, migrate_symbol_across_graphs, run_doctor};
+use proven::config::{
+    ProvenConfig, SessionState, current_agent_role, ensure_proven_gitignore,
+};
+use proven::doctor::{
+    archive_symbol_across_graphs, migrate_symbol_across_graphs, run_doctor_with_options,
+};
 use proven::graph_rag::CodeGraphRAG;
 use proven::hooks::{install_ci_workflow, install_hooks, run_hook_event};
 use proven::mcp::serve_mcp_stdio;
@@ -102,6 +109,8 @@ enum Commands {
         max_mutants: usize,
         #[arg(long)]
         pytest_args: Option<String>,
+        #[arg(long, alias = "fail-on-error")]
+        strict: bool,
         #[arg(long)]
         json: bool,
     },
@@ -236,6 +245,8 @@ enum Commands {
         files: Vec<String>,
         #[arg(long, alias = "repo", default_value = ".")]
         path: String,
+        #[arg(long, alias = "fail-on-error")]
+        strict: bool,
         #[arg(long)]
         json: bool,
     },
@@ -258,12 +269,19 @@ enum Commands {
     Doctor {
         #[arg(long)]
         fix: bool,
+        #[arg(long)]
+        container: bool,
         #[arg(long, alias = "repo", default_value = ".")]
         path: String,
         #[arg(long)]
         json: bool,
         #[command(subcommand)]
         sub: Option<DoctorSubcommands>,
+    },
+    /// Query and report governance telemetry from audit_events.jsonl
+    Audit {
+        #[command(subcommand)]
+        sub: AuditSubcommands,
     },
 }
 
@@ -571,6 +589,8 @@ enum DoctorSubcommands {
     Audit {
         #[arg(long)]
         fix: bool,
+        #[arg(long)]
+        container: bool,
         #[arg(long, alias = "repo", default_value = ".")]
         path: String,
         #[arg(long)]
@@ -593,6 +613,32 @@ enum DoctorSubcommands {
         target: String,
         #[arg(long)]
         reason: Option<String>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditSubcommands {
+    List {
+        #[arg(long)]
+        event_type: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, alias = "repo", default_value = ".")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Report {
+        #[arg(long)]
+        markdown: bool,
+        #[arg(long)]
+        out: Option<String>,
         #[arg(long, alias = "repo", default_value = ".")]
         path: String,
         #[arg(long)]
@@ -727,12 +773,13 @@ fn execute_command(cmd: Commands) {
             spec,
             json: _,
         } => {
+            let eff_blind = blind || current_agent_role().as_deref() == Some("verifier_blind");
             let res = extract_scoped_context_with_options(
                 Path::new(&path),
                 target.as_deref(),
                 file.as_deref(),
                 true,
-                blind,
+                eff_blind,
                 spec.as_deref(),
             );
             print_json(&res);
@@ -745,6 +792,7 @@ fn execute_command(cmd: Commands) {
             mutation_check,
             max_mutants,
             pytest_args,
+            strict,
             json: _,
         } => {
             let res = MicroMutationGate::verify_proof(
@@ -757,6 +805,9 @@ fn execute_command(cmd: Commands) {
                 pytest_args.as_deref(),
             );
             print_json(&res);
+            if strict && res.proof_status != "pass" {
+                std::process::exit(1);
+            }
         }
         Commands::ExplainAttention {
             target,
@@ -1171,10 +1222,14 @@ fn execute_command(cmd: Commands) {
         Commands::CheckCode {
             files,
             path,
+            strict,
             json: _,
         } => {
             let report = check_code_files(Path::new(&path), &files);
             print_json(&report);
+            if strict && !report.passed {
+                std::process::exit(1);
+            }
         }
         Commands::Hook { sub } => match sub {
             HookSubcommands::Install {
@@ -1273,6 +1328,7 @@ fn execute_command(cmd: Commands) {
         },
         Commands::Doctor {
             fix: parent_fix,
+            container: parent_container,
             path: parent_path,
             json: _,
             sub,
@@ -1286,15 +1342,28 @@ fn execute_command(cmd: Commands) {
             };
             match sub {
                 None => {
-                    let report = run_doctor(Path::new(&parent_path), parent_fix);
+                    let report = run_doctor_with_options(
+                        Path::new(&parent_path),
+                        parent_fix,
+                        parent_container,
+                    );
                     print_json(&report);
                     if report.error_count > 0 {
                         std::process::exit(1);
                     }
                 }
-                Some(DoctorSubcommands::Audit { fix, path, json: _ }) => {
+                Some(DoctorSubcommands::Audit {
+                    fix,
+                    container,
+                    path,
+                    json: _,
+                }) => {
                     let eff_p = pick_path(path);
-                    let report = run_doctor(Path::new(&eff_p), fix || parent_fix);
+                    let report = run_doctor_with_options(
+                        Path::new(&eff_p),
+                        fix || parent_fix,
+                        container || parent_container,
+                    );
                     print_json(&report);
                     if report.error_count > 0 {
                         std::process::exit(1);
@@ -1337,6 +1406,80 @@ fn execute_command(cmd: Commands) {
                 }
             }
         }
+        Commands::Audit { sub } => match sub {
+            AuditSubcommands::List {
+                event_type,
+                role,
+                limit,
+                path,
+                json: _,
+            } => {
+                let events = read_audit_events(
+                    Path::new(&path),
+                    event_type.as_deref(),
+                    role.as_deref(),
+                    limit,
+                );
+                print_json(&serde_json::json!({
+                    "status": "success",
+                    "count": events.len(),
+                    "events": events,
+                }));
+            }
+            AuditSubcommands::Report {
+                markdown,
+                out,
+                path,
+                json,
+            } => {
+                let repo = Path::new(&path);
+                let events = read_audit_events(repo, None, None, None);
+                let summary = build_audit_report_summary(&events);
+                let md = format_audit_report_markdown(repo, &events);
+                if let Some(ref out_file) = out {
+                    let out_p = Path::new(out_file);
+                    if let Some(parent) = out_p.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let body = if markdown || out_file.to_ascii_lowercase().ends_with(".md") {
+                        md.clone()
+                    } else {
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "status": "success",
+                            "summary": summary,
+                            "events_count": events.len(),
+                            "events": events,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_string())
+                    };
+                    if let Err(e) = std::fs::write(out_p, body) {
+                        print_json(&serde_json::json!({
+                            "status": "error",
+                            "message": format!("Failed to write audit report to {}: {}", out_file, e),
+                        }));
+                        std::process::exit(1);
+                    }
+                }
+                if markdown && !json {
+                    println!("{}", md);
+                } else {
+                    let mut payload = serde_json::json!({
+                        "status": "success",
+                        "events_count": events.len(),
+                        "summary": summary,
+                    });
+                    if markdown {
+                        payload["markdown"] = serde_json::json!(md);
+                    }
+                    if let Some(out_file) = out {
+                        payload["output_file"] = serde_json::json!(out_file);
+                    }
+                    print_json(&payload);
+                }
+            }
+        },
     }
 }
 

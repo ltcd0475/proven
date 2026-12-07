@@ -1,7 +1,14 @@
 use crate::ast_graph::extract_scoped_context_with_options;
+use crate::audit::{
+    build_audit_report_summary, format_audit_report_markdown, read_audit_events,
+    record_audit_event_with_role,
+};
 use crate::blueprint::generate_blueprint;
 use crate::code_guard::check_code_files;
-use crate::doctor::{archive_symbol_across_graphs, migrate_symbol_across_graphs, run_doctor};
+use crate::config::{current_agent_role, normalize_agent_role};
+use crate::doctor::{
+    archive_symbol_across_graphs, migrate_symbol_across_graphs, run_doctor_with_options,
+};
 use crate::mutation_gate::MicroMutationGate;
 use crate::skill_graph::{
     add_skill_to_graph, bind_skill_with_symbol, catalog_global_skills,
@@ -243,14 +250,61 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["audit", "fix", "migrate", "archive"] },
+                    "container": { "type": "boolean", "description": "Enable container/production Dockerfile, bind, port, CDN, and secret checks" },
                     "from": { "type": "string", "description": "Old symbol reference `<file>::FUNC:<old>` for migrate" },
                     "to": { "type": "string", "description": "New symbol reference `<file>::FUNC:<new>` for migrate" },
                     "target": { "type": "string", "description": "Symbol/file reference `<file>::FUNC:<old>` for archive" },
                     "reason": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "proven_audit_report",
+            "description": "Read governance and mutation proof telemetry from audit_events.jsonl and return summary JSON and Markdown (`# Governance & Mutation Proof Summary`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event_type": { "type": "string", "description": "Optional filter by event_type" },
+                    "role": { "type": "string", "description": "Optional filter by agent role" },
+                    "limit": { "type": "integer", "description": "Optional max number of recent events" },
+                    "markdown": { "type": "boolean", "description": "Include rendered Markdown report" }
+                }
+            }
         }
     ])
+}
+
+fn resolve_mcp_role(args: &Value) -> Option<String> {
+    current_agent_role()
+        .or_else(|| args["agent_role"].as_str().and_then(normalize_agent_role))
+}
+
+fn mcp_role_block(
+    repo_path: &Path,
+    role: &str,
+    action: &str,
+    file: Option<&str>,
+    symbol: Option<&str>,
+    reason: String,
+) -> (Value, bool) {
+    record_audit_event_with_role(
+        repo_path,
+        "ROLE_FIREWALL_VIOLATION",
+        Some(role),
+        file,
+        symbol,
+        &reason,
+        Some(json!({ "source": "mcp", "action": action, "role": role })),
+    );
+    (
+        json!({
+            "status": "error",
+            "code": "ROLE_FIREWALL_VIOLATION",
+            "role": role,
+            "message": reason,
+        }),
+        true,
+    )
 }
 
 fn str_vec_arg(args: &Value, key: &str) -> Vec<String> {
@@ -265,6 +319,7 @@ fn str_vec_arg(args: &Value, key: &str) -> Vec<String> {
 }
 
 pub fn dispatch_mcp_tool(repo_path: &Path, name: &str, args: &Value) -> (Value, bool) {
+    let resolved_role = resolve_mcp_role(args);
     match name {
         "proven_blueprint" => {
             let file = args["file"].as_str().unwrap_or("");
@@ -275,9 +330,26 @@ pub fn dispatch_mcp_tool(repo_path: &Path, name: &str, args: &Value) -> (Value, 
             (json!(res), false)
         }
         "proven_spec_upsert" => {
+            let source_file = args["source_file"].as_str().unwrap_or("");
+            let symbol = args["symbol"].as_str().unwrap_or("");
+            if let Some(ref role) = resolved_role
+                && !matches!(role.as_str(), "architect" | "planner")
+            {
+                return mcp_role_block(
+                    repo_path,
+                    role,
+                    "proven_spec_upsert",
+                    Some(source_file),
+                    Some(symbol),
+                    format!(
+                        "PROVEN ROLE FIREWALL (`{}`): Only `architect` or `planner` may call `proven_spec_upsert`.",
+                        role
+                    ),
+                );
+            }
             let req = UpsertSpecRequest {
-                source_file: args["source_file"].as_str().unwrap_or("").to_string(),
-                symbol: args["symbol"].as_str().unwrap_or("").to_string(),
+                source_file: source_file.to_string(),
+                symbol: symbol.to_string(),
                 domain: args["domain"].as_str().map(ToString::to_string),
                 types_and_imports: args["types_and_imports"].as_str().map(ToString::to_string),
                 module_invariants: args["module_invariants"].as_str().map(ToString::to_string),
@@ -428,12 +500,14 @@ pub fn dispatch_mcp_tool(repo_path: &Path, name: &str, args: &Value) -> (Value, 
             (json!(res), is_err)
         }
         "proven_scoped_context" => {
+            let force_blind = resolved_role.as_deref() == Some("verifier_blind");
+            let blind = force_blind || args["blind"].as_bool().unwrap_or(false);
             let ctx = extract_scoped_context_with_options(
                 repo_path,
                 args["target"].as_str(),
                 args["file"].as_str(),
                 true,
-                args["blind"].as_bool().unwrap_or(false),
+                blind,
                 args["spec"].as_str(),
             );
             (json!(ctx), ctx.status == "error")
@@ -478,11 +552,28 @@ pub fn dispatch_mcp_tool(repo_path: &Path, name: &str, args: &Value) -> (Value, 
                     (json!(res), is_err)
                 }
                 "unbind" => {
+                    let target = args["target"].as_str().unwrap_or("");
+                    let file_arg = args["file"].as_str();
+                    if let Some(ref role) = resolved_role
+                        && matches!(role.as_str(), "coder" | "worker")
+                    {
+                        return mcp_role_block(
+                            repo_path,
+                            role,
+                            "proven_manage_test_graph:unbind",
+                            file_arg,
+                            Some(target),
+                            format!(
+                                "PROVEN ROLE FIREWALL (`{}`): Coder/Worker may not unbind regression tests (`{}`).",
+                                role, target
+                            ),
+                        );
+                    }
                     let res = unbind_test_json(
                         repo_path,
-                        args["target"].as_str().unwrap_or(""),
+                        target,
                         args["test"].as_str().unwrap_or(""),
-                        args["file"].as_str(),
+                        file_arg,
                     );
                     let is_err = res["status"].as_str() == Some("error");
                     (res, is_err)
@@ -495,13 +586,29 @@ pub fn dispatch_mcp_tool(repo_path: &Path, name: &str, args: &Value) -> (Value, 
         }
         "proven_doctor" => {
             let action = args["action"].as_str().unwrap_or("audit");
+            let container = args["container"].as_bool().unwrap_or(false);
             match action {
                 "audit" | "fix" => {
-                    let report = run_doctor(repo_path, action == "fix");
+                    let report = run_doctor_with_options(repo_path, action == "fix", container);
                     let is_err = report.error_count > 0;
                     (json!(report), is_err)
                 }
                 "migrate" => {
+                    if let Some(ref role) = resolved_role
+                        && !matches!(role.as_str(), "architect" | "planner")
+                    {
+                        return mcp_role_block(
+                            repo_path,
+                            role,
+                            "proven_doctor:migrate",
+                            None,
+                            args["from"].as_str(),
+                            format!(
+                                "PROVEN ROLE FIREWALL (`{}`): Only `architect` or `planner` may run `proven_doctor` `migrate`.",
+                                role
+                            ),
+                        );
+                    }
                     let res = migrate_symbol_across_graphs(
                         repo_path,
                         args["from"].as_str().unwrap_or(""),
@@ -512,6 +619,21 @@ pub fn dispatch_mcp_tool(repo_path: &Path, name: &str, args: &Value) -> (Value, 
                     (res, is_err)
                 }
                 "archive" => {
+                    if let Some(ref role) = resolved_role
+                        && !matches!(role.as_str(), "architect" | "planner")
+                    {
+                        return mcp_role_block(
+                            repo_path,
+                            role,
+                            "proven_doctor:archive",
+                            None,
+                            args["target"].as_str(),
+                            format!(
+                                "PROVEN ROLE FIREWALL (`{}`): Only `architect` or `planner` may run `proven_doctor` `archive`.",
+                                role
+                            ),
+                        );
+                    }
                     let res = archive_symbol_across_graphs(
                         repo_path,
                         args["target"].as_str().unwrap_or(""),
@@ -525,6 +647,24 @@ pub fn dispatch_mcp_tool(repo_path: &Path, name: &str, args: &Value) -> (Value, 
                     true,
                 ),
             }
+        }
+        "proven_audit_report" | "audit_report" => {
+            let event_type = args["event_type"].as_str();
+            let role_filter = args["role"].as_str();
+            let limit = args["limit"].as_u64().map(|n| n as usize);
+            let events = read_audit_events(repo_path, event_type, role_filter, limit);
+            let summary = build_audit_report_summary(&events);
+            let markdown = format_audit_report_markdown(repo_path, &events);
+            (
+                json!({
+                    "status": "success",
+                    "events_count": events.len(),
+                    "summary": summary,
+                    "events": events,
+                    "markdown": markdown,
+                }),
+                false,
+            )
         }
         _ => (
             json!({ "status": "error", "message": format!("Unknown MCP tool '{}'", name) }),
@@ -624,4 +764,95 @@ pub fn serve_mcp_stdio(repo_path: &Path) {
     let reader = BufReader::new(stdin.lock());
     let writer = BufWriter::new(stdout.lock());
     serve_mcp_streams(repo_path, reader, writer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_mcp_role_firewall_blind_lock_container_and_audit_report() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path();
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::write(
+            repo.join("src/app.py"),
+            "SECRET = \"sk-realSecretTokenValue1234567890\"\n\ndef calc(x: int) -> int:\n    return x + 1\n",
+        )
+        .expect("write app");
+
+        // tools/list includes proven_audit_report and container property on proven_doctor
+        let tools = tool_definitions();
+        let arr = tools.as_array().expect("tools array");
+        assert!(arr.iter().any(|t| t["name"] == "proven_audit_report"));
+        let doc_tool = arr
+            .iter()
+            .find(|t| t["name"] == "proven_doctor")
+            .expect("doctor tool");
+        assert!(doc_tool["inputSchema"]["properties"]["container"].is_object());
+
+        // coder blocked on proven_spec_upsert, proven_doctor:archive, proven_manage_test_graph:unbind
+        let (res_upsert, err_upsert) = dispatch_mcp_tool(
+            repo,
+            "proven_spec_upsert",
+            &json!({ "agent_role": "coder", "source_file": "src/app.py", "symbol": "calc" }),
+        );
+        assert!(err_upsert);
+        assert_eq!(res_upsert["code"], "ROLE_FIREWALL_VIOLATION");
+
+        let (res_arch, err_arch) = dispatch_mcp_tool(
+            repo,
+            "proven_doctor",
+            &json!({ "agent_role": "coder", "action": "archive", "target": "src/app.py::FUNC:calc" }),
+        );
+        assert!(err_arch);
+        assert_eq!(res_arch["code"], "ROLE_FIREWALL_VIOLATION");
+
+        let (res_unbind, err_unbind) = dispatch_mcp_tool(
+            repo,
+            "proven_manage_test_graph",
+            &json!({ "agent_role": "worker", "action": "unbind", "target": "FUNC:calc", "test": "tests/test_app.py" }),
+        );
+        assert!(err_unbind);
+        assert_eq!(res_unbind["code"], "ROLE_FIREWALL_VIOLATION");
+
+        // verifier_blind forces blind=true on proven_scoped_context even if blind=false passed
+        let (ctx_val, ctx_err) = dispatch_mcp_tool(
+            repo,
+            "proven_scoped_context",
+            &json!({ "agent_role": "verifier_blind", "target": "FUNC:calc", "file": "src/app.py", "blind": false }),
+        );
+        assert!(!ctx_err);
+        assert_eq!(ctx_val["blind_mode"], true);
+
+        // proven_doctor with container=true detects HARDCODED_SECRET_LEAK without Dockerfile
+        let (doc_val, doc_err) = dispatch_mcp_tool(
+            repo,
+            "proven_doctor",
+            &json!({ "action": "audit", "container": true }),
+        );
+        assert!(doc_err);
+        assert!(
+            doc_val["issues"]
+                .as_array()
+                .expect("issues")
+                .iter()
+                .any(|i| i["code"] == "HARDCODED_SECRET_LEAK")
+        );
+
+        // proven_audit_report + alias audit_report return summary + markdown
+        let (rep1, err1) = dispatch_mcp_tool(repo, "proven_audit_report", &json!({ "markdown": true }));
+        assert!(!err1);
+        assert_eq!(rep1["summary"]["event_counts"]["ROLE_FIREWALL_VIOLATION"], 3);
+        assert!(rep1["markdown"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("# Governance & Mutation Proof Summary"));
+
+        let (rep2, err2) = dispatch_mcp_tool(repo, "audit_report", &json!({}));
+        assert!(!err2);
+        assert_eq!(rep2["events_count"], 3);
+    }
 }

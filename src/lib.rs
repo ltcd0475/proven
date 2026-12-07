@@ -1,5 +1,6 @@
 pub mod arena;
 pub mod ast_graph;
+pub mod audit;
 pub mod benchmark;
 pub mod blueprint;
 pub mod code_guard;

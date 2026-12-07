@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use walkdir::WalkDir;
 
 const MAX_SPEC_SNIPPETS: usize = 6;
-const MAX_SPEC_CHARS: usize = 240;
+const MAX_SPEC_CHARS: usize = 1000;
 
 const ALLOWED_ENV_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
 
@@ -1646,6 +1646,39 @@ fn is_unary_minus_before(masked: &str, num_start: usize) -> bool {
     !(last_ch.is_ascii_alphanumeric() || matches!(last_ch, '_' | ')' | ']'))
 }
 
+fn is_http_status_context_line(raw_line: &str) -> bool {
+    let lower = raw_line.to_ascii_lowercase();
+    [
+        "status",
+        "httpexception",
+        "res.status",
+        "reply.code",
+        "statuscode",
+        "http_status",
+        "writeheader",
+        "sendstatus",
+        "jsonresponse(",
+        "response(",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_exempt_http_status_literal(raw_lit: &str, raw_line: &str) -> bool {
+    if raw_lit.contains('.')
+        || raw_lit.contains('e')
+        || raw_lit.contains('E')
+        || raw_lit.starts_with('-')
+    {
+        return false;
+    }
+    let cleaned = raw_lit.replace('_', "");
+    let Ok(code) = cleaned.parse::<u16>() else {
+        return false;
+    };
+    (100..=599).contains(&code) && is_http_status_context_line(raw_line)
+}
+
 /// Extracts hardcoded business numeric literals in `fn_source` that are not backed by any
 /// `discovered_specs` entry (including percentage equivalence `0.15 <-> 15%`) or module-level
 /// `UPPER_SNAKE_CASE` constant definition outside `fn_source`.
@@ -1758,6 +1791,11 @@ pub fn collect_unverified_literals(
                 {
                     continue;
                 }
+            }
+
+            // Exempt HTTP status codes 100..=599 when on an HTTP status context line
+            if is_exempt_http_status_literal(&raw_lit, &raw_line) {
+                continue;
             }
 
             let verified_by_spec = spec_numbers
@@ -2496,5 +2534,33 @@ pub fn audit_changed_files_env_keys(
         referenced_env_keys,
         declared_env_example_keys,
         missing_env_example_keys,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_http_status_exemption_and_max_spec_chars_1000() {
+        assert_eq!(MAX_SPEC_CHARS, 1000);
+        let code = r#"def handler(x: int):
+    if x < 0:
+        raise HTTPException(status_code=400, detail="bad")
+    if x == 0:
+        return JSONResponse({"ok": False}, 404)
+    fee = 250
+    return Response(status_code=201)
+"#;
+        let unverified = collect_unverified_literals(code, "python", &[], code, 1);
+        let lits: Vec<&str> = unverified.iter().map(|u| u.literal.as_str()).collect();
+        assert!(!lits.contains(&"400"), "{:?}", lits);
+        assert!(!lits.contains(&"404"), "{:?}", lits);
+        assert!(!lits.contains(&"201"), "{:?}", lits);
+        assert!(lits.contains(&"250"), "non-HTTP literal 250 must still be caught: {:?}", lits);
+
+        let long_doc = format!("{} 42", "x".repeat(400));
+        let truncated = truncate_chars(&long_doc, MAX_SPEC_CHARS);
+        assert!(truncated.contains("42"));
     }
 }
